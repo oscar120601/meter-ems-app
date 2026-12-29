@@ -55,6 +55,7 @@ jobs:
       matrix:
         os: ${{ fromJSON(needs.plan.outputs.full == 'true' && '["ubuntu-latest", "windows-latest"]' || '["ubuntu-latest"]') }}
     runs-on: ${{ matrix.os }}
+    env: {PYTHONUTF8: "1"}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
