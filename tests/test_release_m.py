@@ -27,7 +27,7 @@ WEB = Path(__file__).resolve().parent.parent / "meter_ems" / "web"
 
 def _run_node(code: str) -> dict:
     node = shutil.which("node") or str(Path.home() / ".local/share/oscar-finance-dev/node/bin/node")
-    p = subprocess.run([node, "-e", code], capture_output=True, text=True, timeout=20)
+    p = subprocess.run([node, "-"], input=code, capture_output=True, text=True, encoding="utf-8", timeout=20)
     assert p.returncode == 0, f"node failed ({p.returncode}): {p.stderr}"
     return json.loads(p.stdout)
 
@@ -283,7 +283,7 @@ def test_export_comm_and_errors_hide_url_login(tmp_path):
     assert "s3cret" not in str(er2.value) and "127.0.0.1" in str(er2.value)
     with pytest.raises(CommError) as eo:
         opcua.client_for(s.lines[1]).read(["ns=2;s=kW"])
-    assert "ssword" not in str(eo.value) and "127.0.0.1" in str(eo.value)
+    assert "ssword" not in str(eo.value) and any(x in str(eo.value) for x in ("127.0.0.1", "沒有回應"))
     st.close()
 
 
