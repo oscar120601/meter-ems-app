@@ -1,0 +1,9 @@
+id: eyc-ths307
+name: 宇田 eYc THS307 溫濕度計
+function: 3
+word_order: CDAB
+max_gap: 8
+points:
+  temp_c: {address: 0x0400, type: f32}
+  humidity_pct: {address: 0x0402, type: f32}
+  dewpoint_c: {address: 0x0404, type: f32}

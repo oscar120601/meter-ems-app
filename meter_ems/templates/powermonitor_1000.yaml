@@ -1,0 +1,18 @@
+# Allen-Bradley PowerMonitor 1000（1408）。量測值用功能碼 4；電能分成 GWh 與 kWh 兩段。
+id: powermonitor-1000
+name: AB PowerMonitor 1000
+function: 4
+word_order: ABCD
+max_gap: 8
+points:
+  current_a: {address: 200, type: f32}
+  current_b: {address: 202, type: f32}
+  current_c: {address: 204, type: f32}
+  current_avg: {address: 206, type: f32}
+  voltage_ll: {address: 222, type: f32}
+  freq_hz: {address: 224, type: f32}
+  # 這款電表功因的正負號代表超前／落後，和其他廠牌相反，所以只取大小
+  pf: {address: 306, type: f32, scale: 0.01, abs: true}
+  power_kw: {address: 314, type: f32}
+  energy_kwh: {address: 408, type: f32, scale: 1000000, plus: [{address: 410, type: f32}]}
+  energy_rev_kwh: {address: 412, type: f32, scale: 1000000, plus: [{address: 414, type: f32}]}

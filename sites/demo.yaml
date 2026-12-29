@@ -1,0 +1,459 @@
+site:
+  name: 範例廠區
+  contract_kw: 240
+  carbon_factor: 0.467
+  utc_offset_h: 8
+  raw_days: 90
+  report_by: 範例能源服務公司
+  tariff:
+    plan: hv3
+lines:
+- id: L1
+  name: A 棟電表
+  protocol: modbus-tcp
+  host: 192.168.10.21
+  port: 502
+  baud: 9600
+  interval_s: 15
+  slow_interval_s: 60
+- id: L2
+  name: B 棟電表
+  protocol: modbus-tcp
+  host: 192.168.10.22
+  port: 502
+  baud: 9600
+  interval_s: 15
+  slow_interval_s: 60
+- id: L3
+  name: 空調設備
+  protocol: modbus-tcp
+  host: 192.168.10.23
+  port: 502
+  baud: 9600
+  interval_s: 15
+  slow_interval_s: 60
+- id: L4
+  name: 冰水主機（BACnet）
+  protocol: bacnet-ip
+  host: ''
+  port: 47808
+  interval_s: 15
+  slow_interval_s: 60
+- id: L5
+  name: 無線感測（MQTT）
+  protocol: mqtt
+  host: 192.168.10.30
+  port: 1883
+  interval_s: 15
+- id: L6
+  name: 空壓系統（OPC UA）
+  protocol: opc-ua
+  host: 192.168.10.40
+  port: 4840
+  interval_s: 15
+  slow_interval_s: 60
+- id: L7
+  name: 太陽能（REST API）
+  protocol: rest
+  host: http://192.168.10.45/api
+  interval_s: 15
+  slow_interval_s: 60
+- id: L8
+  name: 舊監控系統（資料庫）
+  protocol: database
+  type: sqlite
+  database: other-system.db
+  interval_s: 15
+  slow_interval_s: 60
+- id: L9
+  name: 機房設備（SNMP）
+  protocol: snmp
+  version: 2c
+  community: public
+  interval_s: 15
+  slow_interval_s: 60
+devices:
+- id: MAIN
+  name: 總表
+  line: L1
+  unit: 30
+  template: dpm-c530
+  category: 總表
+  area: 機房
+  role: main
+  only:
+  - power_kw
+  - reactive_kvar
+  - energy_kwh
+- id: A1H
+  name: A 棟 1F 空調箱
+  line: L1
+  unit: 1
+  template: dpm-c530
+  category: 空調
+  area: A 棟 1F
+- id: A1L
+  name: A 棟 1F 照明
+  line: L1
+  unit: 2
+  template: dpm-c530
+  category: 照明
+  area: A 棟 1F
+- id: A1P
+  name: A 棟 1F 插座
+  line: L1
+  unit: 3
+  template: dpm-c530
+  category: 插座
+  area: A 棟 1F
+- id: A1M
+  name: A 棟 1F 排風機
+  line: L1
+  unit: 4
+  template: dpm-c530
+  category: 動力
+  area: A 棟 1F
+- id: A2H
+  name: A 棟 2F 空調箱
+  line: L1
+  unit: 5
+  template: dpm-c530
+  category: 空調
+  area: A 棟 2F
+- id: A2L
+  name: A 棟 2F 照明
+  line: L1
+  unit: 6
+  template: dpm-c530
+  category: 照明
+  area: A 棟 2F
+- id: A2P
+  name: A 棟 2F 插座
+  line: L1
+  unit: 7
+  template: dpm-c530
+  category: 插座
+  area: A 棟 2F
+- id: A2M
+  name: A 棟 2F 排風機
+  line: L1
+  unit: 8
+  template: dpm-c530
+  category: 動力
+  area: A 棟 2F
+- id: A3H
+  name: A 棟 3F 空調箱
+  line: L1
+  unit: 9
+  template: dpm-c530
+  category: 空調
+  area: A 棟 3F
+- id: A3L
+  name: A 棟 3F 照明
+  line: L1
+  unit: 10
+  template: dpm-c530
+  category: 照明
+  area: A 棟 3F
+- id: A3P
+  name: A 棟 3F 插座
+  line: L1
+  unit: 11
+  template: dpm-c530
+  category: 插座
+  area: A 棟 3F
+- id: A3M
+  name: A 棟 3F 排風機
+  line: L1
+  unit: 12
+  template: dpm-c530
+  category: 動力
+  area: A 棟 3F
+- id: AM
+  name: A 棟 多迴路電表
+  line: L1
+  unit: 20
+  template: dpm-ma3222
+  circuits:
+  - id: AM1
+    name: A 棟 辦公室照明 1
+    channel: 1
+    category: 照明
+    area: A 棟 1F
+  - id: AM2
+    name: A 棟 辦公室照明 2
+    channel: 4
+    category: 照明
+    area: A 棟 1F
+  - id: AM3
+    name: A 棟 辦公室照明 3
+    channel: 7
+    category: 照明
+    area: A 棟 1F
+  - id: AM4
+    name: A 棟 辦公室照明 4
+    channel: 10
+    category: 照明
+    area: A 棟 1F
+- id: B1H
+  name: B 棟 1F 空調箱
+  line: L2
+  unit: 1
+  template: dpm-c530
+  category: 空調
+  area: B 棟 1F
+- id: B1L
+  name: B 棟 1F 照明
+  line: L2
+  unit: 2
+  template: dpm-c530
+  category: 照明
+  area: B 棟 1F
+- id: B1P
+  name: B 棟 1F 插座
+  line: L2
+  unit: 3
+  template: dpm-c530
+  category: 插座
+  area: B 棟 1F
+- id: B1M
+  name: B 棟 1F 排風機
+  line: L2
+  unit: 4
+  template: dpm-c530
+  category: 動力
+  area: B 棟 1F
+- id: B2H
+  name: B 棟 2F 空調箱
+  line: L2
+  unit: 5
+  template: dpm-c530
+  category: 空調
+  area: B 棟 2F
+- id: B2L
+  name: B 棟 2F 照明
+  line: L2
+  unit: 6
+  template: dpm-c530
+  category: 照明
+  area: B 棟 2F
+- id: B2P
+  name: B 棟 2F 插座
+  line: L2
+  unit: 7
+  template: dpm-c530
+  category: 插座
+  area: B 棟 2F
+- id: B2M
+  name: B 棟 2F 排風機
+  line: L2
+  unit: 8
+  template: dpm-c530
+  category: 動力
+  area: B 棟 2F
+- id: B3H
+  name: B 棟 3F 空調箱
+  line: L2
+  unit: 9
+  template: dpm-c530
+  category: 空調
+  area: B 棟 3F
+- id: B3L
+  name: B 棟 3F 照明
+  line: L2
+  unit: 10
+  template: dpm-c530
+  category: 照明
+  area: B 棟 3F
+- id: B3P
+  name: B 棟 3F 插座
+  line: L2
+  unit: 11
+  template: dpm-c530
+  category: 插座
+  area: B 棟 3F
+- id: B3M
+  name: B 棟 3F 排風機
+  line: L2
+  unit: 12
+  template: dpm-c530
+  category: 動力
+  area: B 棟 3F
+- id: BM
+  name: B 棟 多迴路電表
+  line: L2
+  unit: 20
+  template: dpm-ma3222
+  circuits:
+  - id: BM1
+    name: B 棟 辦公室照明 1
+    channel: 1
+    category: 照明
+    area: B 棟 1F
+  - id: BM2
+    name: B 棟 辦公室照明 2
+    channel: 4
+    category: 照明
+    area: B 棟 1F
+  - id: BM3
+    name: B 棟 辦公室照明 3
+    channel: 7
+    category: 照明
+    area: B 棟 1F
+  - id: BM4
+    name: B 棟 辦公室照明 4
+    channel: 10
+    category: 照明
+    area: B 棟 1F
+- id: AHU1
+  name: AHU-1 空調箱回授
+  line: L3
+  unit: 1
+  template: demo-ahu
+  category: 空調
+  area: A 棟 1F
+- id: AHU2
+  name: AHU-2 空調箱回授
+  line: L3
+  unit: 2
+  template: demo-ahu
+  category: 空調
+  area: B 棟 1F
+- id: OUT
+  name: 室外溫濕度
+  line: L3
+  unit: 3
+  template: eyc-ths307
+  category: 環境
+  area: 屋頂
+- id: CH1
+  name: CH-1 冰水主機
+  line: L4
+  address: 192.168.10.51
+  category: 空調
+  area: 機房
+  points:
+    power_kw:
+      object: analog-input,1
+    energy_kwh:
+      object: analog-input,2
+    water_supply_c:
+      object: analog-input,3
+    water_return_c:
+      object: analog-input,4
+    flow_lpm:
+      object: analog-input,5
+- id: ENV1
+  name: A 棟 2F 會議室溫濕度
+  line: L5
+  topic: building/room1
+  category: 環境
+  area: A 棟 2F
+  points:
+    temp_c:
+      topic: '{topic}/state'
+      path: temperature
+    humidity_pct:
+      topic: '{topic}/state'
+      path: humidity
+- id: ENV2
+  name: B 棟 2F 會議室溫濕度
+  line: L5
+  topic: building/room2
+  category: 環境
+  area: B 棟 2F
+  points:
+    temp_c:
+      topic: '{topic}/state'
+      path: temperature
+    humidity_pct:
+      topic: '{topic}/state'
+      path: humidity
+- id: WTR1
+  name: 自來水總表
+  line: L5
+  topic: building/water
+  category: 水
+  area: 機房
+  points:
+    water_m3:
+      topic: '{topic}/state'
+      path: total
+    flow_lpm:
+      topic: '{topic}/state'
+      path: flow
+      unit: lps
+- id: AIR1
+  name: 空壓機 1 號
+  line: L6
+  prefix: Air.Comp1
+  category: 動力
+  area: 機房
+  points:
+    power_kw:
+      node: ns=2;s={prefix}.kW
+    energy_kwh:
+      node: ns=2;s={prefix}.kWh
+    pressure_kpa:
+      node: ns=2;s={prefix}.Bar
+      scale: 100
+    run_state:
+      node: ns=2;s={prefix}.Run
+- id: PV1
+  name: 太陽能逆變器
+  line: L7
+  url: inverters
+  category: 太陽能
+  area: 屋頂
+  role: info
+  points:
+    power_kw:
+      path: items.[id=INV1].power_w
+      scale: 0.001
+    energy_kwh:
+      path: items.[id=INV1].total_kwh
+    temp_c:
+      path: items.[id=INV1].temperature
+- id: PUMP1
+  name: 揚水泵
+  line: L8
+  category: 動力
+  area: 機房
+  time_column: logged_at
+  query: select tag, value, logged_at from latest
+  points:
+    power_kw:
+      where:
+        tag: PUMP1_KW
+      column: value
+    energy_kwh:
+      where:
+        tag: PUMP1_KWH
+      column: value
+    flow_lpm:
+      where:
+        tag: PUMP1_FLOW
+      column: value
+- id: UPS1
+  name: 機房 UPS
+  line: L9
+  address: 192.168.10.60
+  circuits:
+  - id: UPS1
+    name: 機房 UPS 輸出
+    category: 資訊
+    area: 機房
+    points:
+      power_kw:
+        oid: 1.3.6.1.2.1.33.1.4.4.1.4.1
+        scale: 0.001
+      temp_c:
+        oid: 1.3.6.1.2.1.33.1.2.7.0
+chillers:
+- id: CHP
+  name: 冰水系統
+  water: CH1
+  rated_rt: 22
+  target_kw_rt: 0.7
+weather:
+  point: OUT

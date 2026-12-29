@@ -1,0 +1,25 @@
+# 台達 DPM-C530。浮點數低字組在前；0x0100～0x015F 一次讀完。
+id: dpm-c530
+name: 台達 DPM-C530
+function: 3
+word_order: CDAB
+max_gap: 64
+points:
+  voltage_a: {address: 0x0100, type: f32}
+  voltage_b: {address: 0x0102, type: f32}
+  voltage_c: {address: 0x0104, type: f32}
+  voltage_ll: {address: 0x010E, type: f32}
+  current_a: {address: 0x0120, type: f32}
+  current_b: {address: 0x0122, type: f32}
+  current_c: {address: 0x0124, type: f32}
+  current_avg: {address: 0x0126, type: f32}
+  pf: {address: 0x0132, type: f32}
+  freq_hz: {address: 0x0142, type: f32}
+  power_kw: {address: 0x0144, type: f32}
+  power_a_kw: {address: 0x0146, type: f32}
+  power_b_kw: {address: 0x0148, type: f32}
+  power_c_kw: {address: 0x014A, type: f32}
+  reactive_kvar: {address: 0x014C, type: f32}
+  # 手冊寫整數 Wh，台大現場實測是浮點 kWh
+  energy_kwh: {address: 0x015C, type: f32}
+  energy_rev_kwh: {address: 0x015E, type: f32}

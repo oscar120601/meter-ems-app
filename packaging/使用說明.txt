@@ -1,0 +1,89 @@
+﻿電表 EMS（Windows 免安裝版）
+
+先試用
+  把整個資料夾解壓縮出來，雙擊 MeterEMS.exe，瀏覽器會自動打開。
+  沒有案場設定檔時會進試用模式，數值都是模擬資料。
+  第一次開啟若出現「Windows 已保護您的電腦」，按「其他資訊」再按「仍要執行」。
+
+接上真的電表
+  1. 在畫面右上角按「接上自己的電表」，填閘道器 IP、電表型號和站號。
+     有電表通訊規劃對照表的 Excel，可以直接匯入。
+  2. 按「測試讀取」，和電表面板核對讀值。
+  3. 按「存檔並開始收集」，程式會自己離開試用模式。
+  之後要加電表，用選單「設定與維護」裡的「設定精靈」。
+
+用設定檔和指令（進階）
+  1. 把 sites\demo.yaml 複製成 sites\site.yaml，改成現場的 IP、站號和電表範本。
+  2. 在這個資料夾開啟命令提示字元，先檢查設定（不會連線）：
+       MeterEMS.exe check --site sites\site.yaml
+  3. 每台設備實際讀一次，核對讀值：
+       MeterEMS.exe test --site sites\site.yaml
+       （正在收集時不能執行，要先關掉收集程式）
+  4. 再雙擊 MeterEMS.exe，就會開始收集。
+
+BACnet 設備
+  MeterEMS.exe bacnet-scan --bind 這台電腦的IP/24 --out 掃描.csv
+  在 CSV 填好「迴路名稱」後：
+  MeterEMS.exe bacnet-import 掃描.csv --name 案場名稱 --out sites\site.yaml
+  第一次掃描時 Windows 防火牆會詢問，請允許「私人網路」。
+
+OPC UA 伺服器
+  MeterEMS.exe opcua-scan --url opc.tcp://伺服器IP:4840 --out 點位.csv
+  在 CSV 填好「量測代號」和「迴路名稱」後：
+  MeterEMS.exe opcua-import 點位.csv --url opc.tcp://伺服器IP:4840 --name 案場名稱 --out sites\site.yaml
+
+SNMP 設備（UPS、機房 PDU、網路型溫濕度計）
+  MeterEMS.exe snmp-scan --target 設備IP --out 點位.csv
+  在 CSV 填好「量測代號」和「迴路名稱」後：
+  MeterEMS.exe snmp-import 點位.csv --name 案場名稱 --out sites\site.yaml
+
+REST API、資料庫的寫法見 https://github.com/oscar120601/meter-ems 的 README。
+
+查修與節能
+  左邊選單的「異常迴路」列出可能接錯、讀不到或讀值怪的迴路，可以下載查修清單。
+  「用電分析」看下班與假日用電，以及節能前後比較。
+  「匯出資料」可下載 Excel 或 CSV。
+  國定假日要自己填在 sites\site.yaml 的 holidays，沒填會當成上班日。
+
+用電階層、虛擬點位、事件
+  「用電階層」從總用電往下查到棟、樓層、系統和迴路。
+  「虛擬點位」把現有電表加加減減，例如總表減各分路，也可以設上下限告警。
+  「歷史趨勢」的圖上按兩下，可以登記更換設備、停電等事件。
+
+用電預測
+  推估接下來兩週每天的用電、最高需量和整月用電，至少要 14 天資料。
+  在設定精靈填室外溫度計、縣市和氣象署授權碼，預測會跟著天氣調整。
+
+用電月報
+  選月份，寫上說明與建議，按「下載 PDF」就能交給業主。
+  也可以設定每個月自動寄給業主，寫法見 README 的「用電月報」。
+
+儀表板
+  按「編輯」把小部件拖進版面，最後按「儲存」。大螢幕按「全螢幕」。
+
+資料品質與自動恢復
+  「資料品質」頁列出缺資料的時段，以及換表、電度歸零的登記。
+  「數值修正」頁可以刪除或修改異常值，原始值會保留，隨時能還原。
+  「設定紀錄」頁列出設定檔每次改了什麼，管理者可以還原。
+  程式當掉會自動重新啟動。要開機後自動收集，用「以系統管理員身分執行」開啟命令提示字元，在這個資料夾執行：
+    MeterEMS.exe autostart on
+  取消：MeterEMS.exe autostart off
+
+告警與備份
+  「告警與備份」頁列出斷線、快超約等狀況。要用 Email 或 LINE 通知，設定方法見 README 的「告警」。
+  設定好先測試：MeterEMS.exe alert-test --site sites\site.yaml
+  每天凌晨 3 點自動備份到 data\backups，保留 7 份。建議在 site.yaml 的 backup 改到別顆硬碟或 NAS。
+  還原：關掉程式等兩分鐘，再執行 MeterEMS.exe restore data\backups\日期
+
+給 Power BI、Grafana 取數據
+  建立金鑰：MeterEMS.exe api-key add PowerBI（只顯示一次，請存好）
+  停用金鑰：MeterEMS.exe api-key remove PowerBI
+  接法見 README 的「給其他軟體取數據」。
+
+注意
+  黑色視窗關掉就會停止收集。
+  請把電腦的自動睡眠關掉，睡眠期間不會收集。
+  資料存在 data\site.db。更新版本時，把舊資料夾的 sites\site.yaml、sites\templates 和 data（含 API 金鑰）複製到新資料夾。
+  不要放在 Program Files，那裡不能寫入資料。
+  同一個閘道器埠不要同時跑另一套收集軟體。
+  給別人看之前，先在「帳號」頁建立管理者，之後所有人都要登入。只能用在內部網路。

@@ -1,0 +1,18 @@
+# 啟動：docker compose up -d --build　　看紀錄：docker compose logs -f
+services:
+  meter-ems:
+    build: .
+    image: meter-ems
+    restart: unless-stopped
+    security_opt: ["no-new-privileges:true"]
+    # network_mode: host   # 要用 BACnet 掃描時打開這行，並刪掉下面的 ports（只適用 Linux 主機）
+    ports:
+      # 預設只有這台主機開得了。先建立管理者帳號，再改成 "8600:8600" 給別的電腦看，見 README「登入與權限」
+      - "${METER_EMS_BIND:-127.0.0.1}:8600:8600"
+    volumes:
+      - ./config:/config   # 把 site.yaml 放在這裡；沒有就進試用模式
+      - ./data:/data       # 歷史資料庫，更新版本不會不見
+    stop_grace_period: 75s
+    logging:               # 紀錄檔最多 5 份、每份 10 MB，不會把硬碟寫滿
+      driver: json-file
+      options: {max-size: "10m", max-file: "5"}

@@ -1,0 +1,6 @@
+*
+!meter_ems
+!sites/demo.yaml
+!sites/templates
+!requirements.txt
+**/__pycache__

@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+.pytest_cache/
+data/
+.DS_Store
+# 案場設定含內網 IP，預設不放進 GitHub
+sites/*.yaml
+!sites/demo.yaml
+dist/
+build/
+config/

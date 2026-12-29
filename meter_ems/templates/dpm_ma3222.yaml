@@ -1,0 +1,15 @@
+# 台達 DPM-MA3222 多迴路電表。通道 1～12 是 A1～A12，13～24 是 B1～B12。
+id: dpm-ma3222
+name: 台達 DPM-MA3222（多迴路）
+function: 3
+word_order: ABCD
+max_gap: 24
+channels:
+  count: 24
+  group_size: 3
+  groups: [0x1400, 0x1700, 0x1A00, 0x1D00, 0x2400, 0x2700, 0x2A00, 0x2D00]
+  points:
+    current_avg: {offset: 0x00, type: i32, scale: 0.001}
+    power_kw: {offset: 0x08, type: i32, scale: 0.001}
+    pf: {offset: 0x20, type: i16, scale: 0.001}
+    energy_kwh: {offset: 0x44, type: u32, scale: 0.1}

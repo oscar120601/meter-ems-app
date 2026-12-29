@@ -1,0 +1,13 @@
+# 示範用的空調箱控制器（虛構位址）：說明設備回授也是用同一種範本
+id: demo-ahu
+name: 空調箱控制器（示範）
+function: 3
+word_order: ABCD
+max_gap: 8
+points:
+  temp_c: {address: 100, type: i16, scale: 0.1, speed: fast}
+  humidity_pct: {address: 101, type: u16, scale: 0.1, speed: fast}
+  valve_pct: {address: 102, type: u16, scale: 0.1}
+  airflow_cmh: {address: 104, type: u32}
+  air_speed_ms: {address: 106, type: u16, scale: 0.01}
+  speed_hz: {address: 107, type: u16, scale: 0.01}

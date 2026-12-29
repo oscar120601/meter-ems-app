@@ -1,0 +1,167 @@
+name: 測試與打包
+# 私人專案每月的免費額度有限，Windows 算 2 倍、Mac 約 10 倍，PR 不自動跑檢查（由審查時在本機跑完整測試），所以：
+#   合併到 main 且版本號還沒發佈過：跑 Linux、Windows、Mac、容器、資料庫，全過才發佈。
+#   合併到 main 但版本號已經發佈過：什麼都不跑。
+#   手動按「Run workflow」：預設只跑 Linux 測試和資料庫測試；勾「完整檢查」才加跑 Windows、Mac、容器。手動跑都不發佈。
+on:
+  push:
+    branches: [main]
+    paths-ignore: ["**.md"]
+  workflow_dispatch:
+    inputs:
+      full:
+        description: 完整檢查（加跑 Windows、Mac、容器，不發佈）
+        type: boolean
+        default: false
+# 同一個分支有新的就停掉舊的；連續合併好幾個 PR 時，只有最後一個會打包
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      run: ${{ steps.see.outputs.run }}
+      full: ${{ steps.see.outputs.full }}
+    env: {GH_TOKEN: "${{ github.token }}", INPUT_FULL: "${{ inputs.full }}"}
+    steps:
+      - uses: actions/checkout@v7
+      - id: see
+        run: |
+          v=v$(sed -n '/__version__/s/.*"\(.*\)".*/\1/p' meter_ems/__init__.py)
+          run=false
+          full=false
+          case "$GITHUB_EVENT_NAME" in
+            workflow_dispatch)
+              run=true
+              if [ "$INPUT_FULL" = "true" ]; then full=true; fi
+              ;;
+            push)
+              if ! gh release view "$v" >/dev/null 2>&1; then
+                run=true
+                full=true
+              fi
+              ;;
+          esac
+          echo "$v 執行：$run，完整檢查：$full"
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+          echo "full=$full" >> "$GITHUB_OUTPUT"
+  test:
+    needs: plan
+    if: needs.plan.outputs.run == 'true'
+    strategy:
+      matrix:
+        os: ${{ fromJSON(needs.plan.outputs.full == 'true' && '["ubuntu-latest", "windows-latest"]' || '["ubuntu-latest"]') }}
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with: {python-version: "3.13"}
+      - run: pip install -r requirements-dev.txt
+      - run: python -m pytest -q
+  databases:
+    # 對真正的資料庫伺服器測試
+    needs: plan
+    if: needs.plan.outputs.run == 'true'
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env: {POSTGRES_USER: ems, POSTGRES_PASSWORD: Ems_test_2026}
+        ports: ["15432:5432"]
+      mysql:
+        image: mysql:8.4
+        env: {MYSQL_USER: ems, MYSQL_PASSWORD: Ems_test_2026, MYSQL_DATABASE: ems, MYSQL_RANDOM_ROOT_PASSWORD: "1"}
+        ports: ["13306:3306"]
+      sqlserver:
+        image: mcr.microsoft.com/mssql/server:2022-latest
+        env: {ACCEPT_EULA: "Y", MSSQL_SA_PASSWORD: Ems_test_2026}
+        ports: ["11433:1433"]
+    env: {EMS_TEST_DB: "1"}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with: {python-version: "3.13"}
+      - run: pip install -r requirements-dev.txt
+      - run: python -m pytest -q tests/test_sources.py -k real_database
+  windows:
+    needs: plan
+    if: needs.plan.outputs.full == 'true'
+    runs-on: windows-latest
+    env: {PYTHONUTF8: "1"}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with: {python-version: "3.13"}
+      - run: pip install -r requirements.txt "pyinstaller>=6,<7"
+      - run: python packaging/build_portable.py
+      # 解壓到含中文和空格的路徑再啟動，和使用者的情況一樣
+      - run: |
+          $d = "$env:RUNNER_TEMP\電表 EMS"
+          Expand-Archive (Get-Item dist\*.zip) $d
+          python packaging/smoke_test.py http://127.0.0.1:8600 "$d\MeterEMS\MeterEMS.exe" start
+          Push-Location "$d\MeterEMS"
+          copy sites\demo.yaml sites\site.yaml
+          python "$env:GITHUB_WORKSPACE\packaging\autostart_test.py" .\MeterEMS.exe
+          Pop-Location
+      - uses: actions/upload-artifact@v7
+        with: {name: windows, path: dist/*.zip, retention-days: 3}
+  mac:
+    needs: plan
+    if: needs.plan.outputs.full == 'true'
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with: {python-version: "3.13"}
+      - run: pip install -r requirements.txt "pyinstaller>=6,<7"
+      - run: python packaging/build_portable.py
+      # 模擬從瀏覽器下載：解壓到含中文和空格的路徑，全部標成「從網路下載」，再用啟動檔開啟
+      - run: |
+          d="$RUNNER_TEMP/電表 EMS"
+          mkdir "$d" && ditto -x -k dist/*.zip "$d"
+          xattr -r -w com.apple.quarantine "0083;00000000;Safari;" "$d/MeterEMS"
+          cd "$d/MeterEMS" && ls -la
+          "$pythonLocation/bin/python" "$GITHUB_WORKSPACE/packaging/smoke_test.py" http://127.0.0.1:8600 /bin/bash ./啟動.command
+          test -z "$(find . -xattrname com.apple.quarantine | head -1)"
+          ./MeterEMS check --site sites/demo.yaml
+          # 上一步只關掉啟動檔，試用模式的程式還在，要先結束才不會占用連接埠
+          pkill -x MeterEMS; sleep 3
+          cp sites/demo.yaml sites/site.yaml
+          "$pythonLocation/bin/python" "$GITHUB_WORKSPACE/packaging/autostart_test.py" ./MeterEMS
+      - uses: actions/upload-artifact@v7
+        with: {name: mac, path: dist/*.zip, retention-days: 3}
+  container:
+    needs: plan
+    if: needs.plan.outputs.full == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: docker compose up -d --build
+      - run: python3 packaging/smoke_test.py http://127.0.0.1:8600
+      - run: |
+          v=$(sed -n '/__version__/s/.*"\(.*\)".*/\1/p' meter_ems/__init__.py)
+          docker save meter-ems | gzip > meter-ems-$v-docker-amd64.tar.gz
+      - uses: actions/upload-artifact@v7
+        with: {name: container, path: "*.tar.gz", retention-days: 3}
+  release:
+    # 合併到 main 且版本號是新的，就自動發佈
+    if: github.event_name == 'push' && needs.plan.outputs.full == 'true'
+    needs: [plan, test, databases, windows, mac, container]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env: {GH_TOKEN: "${{ github.token }}"}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with: {path: out, merge-multiple: true}
+      - run: |
+          v=v$(sed -n '/__version__/s/.*"\(.*\)".*/\1/p' meter_ems/__init__.py)
+          if gh release view "$v" >/dev/null 2>&1; then echo "$v 已經發佈過"; exit 0; fi
+          # 先後合併兩個版本時，舊版可能比較晚發佈完，所以只有版本號最大的才標成最新版
+          top=$( (echo "$v"; gh release list --limit 100 --json tagName --jq '.[].tagName') | sort -V | tail -1)
+          [ "$top" = "$v" ] && latest=true || latest=false
+          gh release create "$v" out/* --latest=$latest --target "$GITHUB_SHA" --title "電表 EMS $v" --generate-notes
