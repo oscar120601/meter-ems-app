@@ -7,8 +7,8 @@ const BoardLayout = (() => {
   // 各小部件合理的最小寬高（欄 × 列）；已存小部件若比這個小，由 minSizeOf 保留原值不硬撐大
   const MIN_SIZES = {
     kpi: [4, 4], number: [2, 3], gauge: [3, 4], compare: [3, 4], progress: [3, 4], table: [4, 3],
-    trend: [4, 4], mixed: [4, 4], usage: [4, 4], pie: [3, 4], rank: [3, 4], heat: [4, 4], flow: [4, 4],
-    scatter: [4, 4], hist: [4, 4], phase: [5, 4], picture: [4, 4],
+    trend: [4, 4], mixed: [4, 4], usage: [4, 4], pie: [3, 4], rank: [3, 4], heat: [4, 4], week: [4, 4], flow: [4, 4],
+    scatter: [4, 4], hist: [4, 4], duration: [4, 4], phase: [5, 4], picture: [4, 4],
     alerts: [4, 3], demand: [3, 4], offline: [3, 3], issues: [4, 3], lamps: [3, 3], remind: [3, 3],
     cost: [4, 5], contract: [4, 4], forecast: [4, 5], chiller: [4, 5], saving: [4, 4],
     note: [2, 3], clock: [2, 3],
@@ -260,6 +260,9 @@ const BoardLayout = (() => {
     close: svg('<path d="M5 5l10 10M15 5L5 15"/>'),
     undo: svg('<path d="M4.5 8.5H12a4 4 0 1 1 0 8H8.5M4.5 8.5L8 5M4.5 8.5L8 12"/>'),
     tidy: svg('<rect x="3" y="3.5" width="6" height="5.5" rx="1"/><rect x="11" y="3.5" width="6" height="5.5" rx="1"/><rect x="3" y="11" width="14" height="5.5" rx="1"/>'),
+    more: svg('<circle cx="5" cy="10" r="1.4" fill="currentColor" stroke="none"/><circle cx="10" cy="10" r="1.4" fill="currentColor" stroke="none"/><circle cx="15" cy="10" r="1.4" fill="currentColor" stroke="none"/>'),
+    table: svg('<rect x="3" y="4" width="14" height="12" rx="1.5"/><path d="M3 8.5h14M8.5 8.5V16"/>'),
+    chart: svg('<path d="M3.5 15.5h13M5.5 12l3-4 3 2.5 3.5-5"/>'),
   };
 
   // 配色選擇用的縮小儀表板預覽（依這個儀表板的實際小部件位置與類型繪製縮圖；空版面時用堆疊柱＋折線）

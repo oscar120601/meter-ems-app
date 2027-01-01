@@ -42,7 +42,7 @@ const ctx = {{console, JSON, setTimeout: () => 0, clearTimeout() {{}}, crypto: g
     if (path === 'model-read') {{ const r = structuredClone(reads[body.model.shift]); if (body.at != null && body.at !== r.at) throw new Error('換一點要重讀'); return r; }}
     return structuredClone({{'model-check': ctx.chk || {dump(OK)}, 'model-paste': {dump(models.paste(chr(10).join(["名稱\t位址\t資料型別\t單位", "Frequency\t3110\tFLOAT32\tHz"])))}, 'model-save': {dump(SAVED)}, 'model-drop': {{name: 'x', templates: [], models: []}}, 'model-take': ctx.take, 'draft-list': []}}[path] ?? (body.rows ? {{rows: body.rows.map(() => ({{st: 'ok', issues: [], diff: []}})), notes: [], opts: {{}}, count: {{}}, rev: 1, t: 1}} : {{rev: 1, t: 1}})); }}}};
 vm.createContext(ctx);
-vm.runInContext('const WZ = {{first: [], results: {{}}}}; globalThis.WZ = WZ;\\n' + {json.dumps(src)} + '\\nObject.assign(globalThis, {{wmEditNew, wmFrom, wmClick, wmEdit, wmDraw, wmRead, wmPick, wmList, wmLines, wmTry, wmState, wmOpt, wmVal, wmNum, wiDirty}});', ctx);
+vm.runInContext('const WZ = {{first: [], results: {{}}}}; globalThis.WZ = WZ;\\n' + {json.dumps(src)} + '\\nObject.assign(globalThis, {{wmEditNew, wmFrom, wmClick, wmEdit, wmDraw, wmRead, wmPick, wmList, wmLines, wmTry, wmPatch, wmCheck, wmState, wmOpt, wmVal, wmNum, wiDirty}});', ctx);
 ctx.WZ.data = {dump(DATA)};
 const pick = (o, more = {{}}) => ({{value: '+new', dataset: {{}}, closest: (q) => q in o ? o[q] : null, ...more}}), btn = (d = {{}}, o = {{}}) => ({{dataset: d, closest: (q) => o[q] || null}}), set = (d, value) => ctx.wmEdit({{dataset: d, value, id: ''}});
 const imp = () => ctx.WZ.imp = {{rows: {dump(rows)}, res: {{opts: {{型號: []}}, rows: [], count: {{}}, notes: []}}, notes: [], show: '', limit: 100, back: []}};
@@ -165,3 +165,94 @@ await ctx.wmEdit(f(4e5)); out.push(ctx.said, sent.length); ctx.take = {same: '�
 ctx.take = """ + json.dumps(SAVED | {"used": ["水泵"]}, ensure_ascii=False) + """; await ctx.wmClick('wm-over', btn()); return [...out, sent.at(-1)[1], view.innerHTML, ctx.WZ.data.models.length];""", start=";")
     assert "太大" in r[0] and r[1] == 0 and "已經有「施耐德 PM5560」" in r[2] and "水泵" in r[2] and r[3] == {"text": "內容", "over": False}
     assert r[4]["over"] is True and "已匯入「施耐德 PM5560」" in r[5] and "重新啟動" in r[5] and "wm-over" not in r[5] and r[6] == 1
+
+
+def test_editing_connection_or_check_keeps_read_button_and_clears_old_result():
+    """4.B1：改站號、IP、連接埠和背景檢查完成後，「試讀」是同一個按鈕，舊讀值馬上消失；換回一般連線會收起 IP 欄。"""
+    r = run("""
+let rewrites = 0, html = '', hasIp = false;
+const res = {innerHTML: '', hidden: true, contains: () => false, querySelectorAll: () => []};
+const rb = {className: 'main', textContent: '試讀'};
+const tryEl = {
+  get innerHTML() { return html; },
+  set innerHTML(v) { rewrites++; html = v; hasIp = v.includes('data-t="host"'); res.innerHTML = ''; res.hidden = true; rb.className = v.includes('再讀一次') ? '' : 'main'; rb.textContent = v.includes('再讀一次') ? '再讀一次' : '試讀'; },
+  contains: () => false, querySelectorAll: () => [],
+  querySelector: (q) => q === '#wm-res' ? (html.includes('id="wm-res"') ? res : null) : q === '[data-t=host]' ? (hasIp ? {} : null) : q === '[data-a=wm-read]' ? rb : null,
+};
+el['#wm-try'] = tryEl;
+tryEl.innerHTML = ctx.wmTry(W);
+// 切到直接填 IP：要重畫以出現 IP/連接埠欄
+set({t: 'line'}, '+ip'); const afterIpLine = [rewrites, hasIp];
+W.host = '10.0.0.3'; W.unit = '7';
+await ctx.wmRead(); const afterRead = [rewrites, rb.textContent, rb.className, res.innerHTML.length > 0, res.hidden];
+const keep = rb;
+// 改站號、IP、連接埠與背景檢查：都不能重畫 #wm-try（按鈕是同一個），舊讀值消失
+set({t: 'unit'}, '8'); const afterUnit = [rewrites, tryEl.querySelector('[data-a=wm-read]') === keep, res.innerHTML, res.hidden, rb.textContent, rb.className];
+await ctx.wmRead();
+set({t: 'host'}, '10.0.0.4'); const afterHost = [rewrites, tryEl.querySelector('[data-a=wm-read]') === keep, res.innerHTML, res.hidden];
+await ctx.wmRead();
+set({t: 'port'}, '503'); const afterPort = [rewrites, tryEl.querySelector('[data-a=wm-read]') === keep, res.innerHTML, res.hidden];
+await ctx.wmCheck(W); const afterCheck = [rewrites, tryEl.querySelector('[data-a=wm-read]') === keep];
+// 切回已登記連線：重畫並收起 IP 欄
+set({t: 'line'}, '閘道'); const afterBack = [rewrites, hasIp];
+return {afterIpLine, afterRead, afterUnit, afterHost, afterPort, afterCheck, afterBack};""")
+    assert r["afterIpLine"] == [2, True]
+    assert r["afterRead"] == [2, "再讀一次", "", True, False]
+    assert r["afterUnit"] == [2, True, "", True, "試讀", "main"]
+    assert r["afterHost"] == [2, True, "", True]
+    assert r["afterPort"] == [2, True, "", True]
+    assert r["afterCheck"] == [2, True]
+    assert r["afterBack"] == [3, False]
+
+
+def test_stale_read_is_discarded_when_settings_change_in_flight_and_focus_returns():
+    """第 1 輪審查必改 2 + 建議 1：讀取中改站號、IP、點位位址（含回應失敗）皆不採用舊結果並提示；鍵盤按試讀讀完後焦點放回按鈕。"""
+    r = run("""
+const origPost = ctx.wzPost;
+let resolvePost, rejectPost;
+ctx.wzPost = (path, body) => path === 'model-read' ? new Promise((ok, no) => { resolvePost = () => ok(structuredClone(reads['0'])); rejectPost = () => no(new Error('連線逾時')); }) : origPost(path, body);
+const body = {tag: 'BODY'};
+let focused = 0;
+const rb = {dataset: {a: 'wm-read'}, disabled: false, className: 'main', textContent: '試讀', focus() { focused++; ctx.document.activeElement = rb; }};
+ctx.document.body = body;
+ctx.document.querySelector = (q) => q === '#wm-try [data-a=wm-read]' ? rb : null;
+ctx.document.querySelectorAll = (q) => q.includes('wm-read') ? [rb] : [];
+
+W.line = '+ip'; W.host = '10.0.0.1'; W.port = '502'; W.unit = '9'; W.m.gap = 0;
+// 1. 讀取中改站號 → 不採用舊結果與 gap，提示再按一次，按鈕恢復可按
+let p = ctx.wmRead();
+W.unit = '7';
+resolvePost(); await p;
+const byUnit = [W.res, W.m.gap, ctx.said, W.busy, rb.disabled];
+
+// 2. 讀取中改 IP 且請求失敗 → 不顯示舊錯誤，改提示再按一次
+p = ctx.wmRead();
+W.host = '10.0.0.2';
+rejectPost(); await p;
+const byHostErr = [W.res, ctx.said, W.busy, rb.disabled];
+
+// 3. 讀取中改點位位址 → 不採用舊結果並提示
+p = ctx.wmRead();
+W.m.pts[0].a = '9999';
+resolvePost(); await p;
+const byAddr = [W.res, W.m.gap, ctx.said, W.busy];
+
+// 4. 鍵盤焦點在試讀按鈕，讀取中焦點被移到 body，讀完應放回按鈕；若焦點已移到別的欄位則不搶焦點
+ctx.document.activeElement = rb;
+p = ctx.wmRead();
+ctx.document.activeElement = body;      // 模擬 disabled 後瀏覽器把焦點退回 body
+resolvePost(); await p;
+const focusBack = [focused, ctx.document.activeElement === rb, !!W.res];
+
+const other = {tag: 'INPUT'};
+ctx.document.activeElement = rb;
+p = ctx.wmRead();
+ctx.document.activeElement = other;     // 使用者自己切到別的輸入欄
+resolvePost(); await p;
+const focusKept = [focused, ctx.document.activeElement === other];
+return {byUnit, byHostErr, byAddr, focusBack, focusKept};""")
+    assert r["byUnit"] == [None, 0, "連線或站號改了，請再按一次試讀", False, False]
+    assert r["byHostErr"] == [None, "連線或站號改了，請再按一次試讀", False, False]
+    assert r["byAddr"] == [None, 0, "點位表改了，請再按一次試讀", False]
+    assert r["focusBack"] == [1, True, True]
+    assert r["focusKept"] == [1, True]

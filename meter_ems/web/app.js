@@ -268,7 +268,14 @@ function sources(want) {
   return [...(sum ? [['total', '總用電', '', ''], ...SITE.categories.map((c) => ['cat.' + c, c + '（合計）', '', '分類合計']), ...SITE.places.map((p) => [p, label(p + ':x'), '位置', '位置合計']), ...(SITE.equips || []).map((p) => [p, label(p + ':x'), '設備', '設備合計']), ...Object.keys(SITE.boards || {}).map((p) => [p, label(p + ':x'), '配電盤', '配電盤合計'])] : []),
     ...SITE.circuits.filter((c) => c.role === 'virtual' && has(c)).map((c) => row(c, '虛擬點位')), ...SITE.circuits.filter((c) => c.role !== 'virtual' && has(c)).map((c) => row(c, '單一迴路'))];
 }
-const sourceOptions = (sel) => { const g = new Map(); sources(['power_kw', 'energy_kwh']).forEach((x) => g.set(x[3], [...(g.get(x[3]) || []), x])); return [...g].map(([n, l]) => { const o = l.map(([id, name]) => `<option value="${esc(id)}" ${id === sel ? 'selected' : ''}>${esc(name)}</option>`).join(''); return n ? `<optgroup label="${n}">${o}</optgroup>` : o; }).join(''); };
+const sourceOptions = (sel, onlyPower = false) => {
+  const hasP = (id) => !onlyPower || (isGroup(id)
+    ? (SITE.sums ? (SITE.sums[id] || []).some(([p]) => (SITE.circuits.find((c) => c.id === p)?.quantities || []).includes('power_kw')) : true)
+    : (SITE.circuits.find((c) => c.id === id)?.quantities || []).includes('power_kw'));
+  const g = new Map();
+  sources(['power_kw', 'energy_kwh']).filter(([id]) => hasP(id)).forEach((x) => g.set(x[3], [...(g.get(x[3]) || []), x]));
+  return [...g].map(([n, l]) => { const o = l.map(([id, name]) => `<option value="${esc(id)}" ${id === sel ? 'selected' : ''}>${esc(name)}</option>`).join(''); return n ? `<optgroup label="${n}">${o}</optgroup>` : o; }).join('');
+};
 const qOf = (k) => k.slice(k.lastIndexOf(':') + 1);
 // 顏色跟著點位走：加減其他點位時，原本的顏色不變（同一張圖最多 6 條、全部最多 12 條）
 function toggle(key) {

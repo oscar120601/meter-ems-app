@@ -50,7 +50,7 @@ function wzWeather() {
   <p class="muted">授權碼要自己到<a href="https://opendata.cwa.gov.tw/" target="_blank" rel="noopener">氣象資料開放平臺</a>免費申請。這台電腦要能上網，連不上時預測照常，只是不看天氣。${out.length ? '' : '室外溫度計要先在「電表與點位」加入，才會出現在選單。'}</p></section>`;
 }
 const WZ_TREND = [[5, '5 分鐘', 3], [15, '15 分鐘', 9], [30, '30 分鐘', 18], [60, '1 小時', 36]];
-const wzTrendGB = m => (m || 15) === 15 ? '1.4' : '2.8';
+const wzTrendGB = m => (m || 15) === 15 ? '2.1' : '3.9';
 function wzSite() {
   const s = WZ.data.site;
   return `<section class="card wz"><h2>案場資料</h2><div class="tools" data-site>${wzField('系統名稱（顯示在左上角）', 'title', s.title, 'maxlength="30" placeholder="能源管理系統" style="width:240px"')}${wzField('案場名稱', 'name', s.name, 'maxlength="60" style="width:280px"')}${wzField('契約容量（kW，不知道可以先空白）', 'contract_kw', s.contract_kw, 'type="number" min="0" step="any" style="width:200px"')}

@@ -74,6 +74,55 @@ class Queries:
         ps = self.pieces(key)
         return {i: 1 for i, _ in ps} | {m: -1 for _, minus in ps for m in minus}
 
+    def demand_pieces(self, key: str) -> list[tuple[str, tuple[str, ...]]]:
+        """算 15 分鐘需量要讀的功率點位：[(加這顆, (減這幾顆))]。沒有有效功率時回傳空清單。"""
+        if key == "total":
+            return [(c.id, ()) for c in self.power_circuits if "power_kw" in c.points]
+        if key in self.groups:
+            return self.pieces(key, "power_kw")
+        c = self.by.get(key)
+        return [(key, ())] if c is not None and "power_kw" in c.points else []
+
+    def demand_month(self, key: str, m0: int, m1: int, now: int | None = None) -> tuple[dict[int, float], list[int]]:
+        """一個曆月內每 15 分鐘的有效需量（電費頁與負荷持續曲線共用這一份規則）。
+
+        - 整格都在 [m0, min(m1, now_b15)) 內且已結束。
+        - 合計照 pieces 加減，缺任何一個迴路、或讀值不到該月平常一半的那一格不算。
+        - 負值當 0；沒有 15 分鐘資料不拿較粗的平均代替。
+        - 結束的月份暫存一天；修正數值、登記換表、改虛擬點位會呼叫 clear() 清掉重算。
+        回傳 ({時間: 需量 kW}, 所有至少有一個迴路有資料的 15 分鐘時間清單)。
+        """
+        now_b15 = (int(time.time()) if now is None else int(now)) // B15 * B15
+        end = min(m1, now_b15)
+        if end <= m0:
+            return {}, []
+
+        def compute() -> tuple[dict[int, float], list[int]]:
+            ps = self.demand_pieces(key)
+            if not ps:
+                return {}, []
+            if len(ps) == 1 and not ps[0][1] and (c := self.by.get(ps[0][0])) and c.role == "virtual":
+                pid = f"{c.id}:power_kw"
+                s = self.store.series([pid], m0, end, B15, self.off).get(pid, {})
+                thin = self.store.thin([pid], m0, end)
+                full = {t: max(0.0, v[0]) for t, v in sorted(s.items()) if m0 <= t < end and t not in thin}
+                return full, sorted(t for t in s if m0 <= t < end)
+            weights: dict[str, int] = {}
+            for plus, minus in ps:
+                weights[f"{plus}:power_kw"] = 1
+                for m in minus:
+                    weights[f"{m}:power_kw"] = -1
+            pids = list(weights)
+            total = self.store.net15(weights, m0, end)
+            thin = self.store.thin(pids, m0, end)
+            need = len(weights)
+            full = {t: max(0.0, v) for t, (v, k) in sorted(total.items()) if k >= need and t not in thin}
+            return full, sorted(total)
+
+        if m1 + 3600 < now_b15:
+            return self._cached(("demand-month", key, m0), 86400, compute)
+        return self._cached(("demand-month", key, m0, end), 60, compute)
+
     def sum_kwh(self, key: str, t0: int, t1: int) -> tuple[float | None, bool]:
         """(用電量, 是不是每一顆電表都有資料)"""
         ps = self.pieces(key)

@@ -258,23 +258,112 @@ class Analysis:
             return [self.by[c] for c in self.q.members(key, None)]
         return [self.by[key]] if key in self.by else []
 
-    def heat(self, key: str, days: int) -> dict:
-        """每天 24 小時的平均功率。多個迴路相加時，缺任何一個就留空，避免看成用電下降。"""
+    def heat(self, key: str, days: int = 14, quantity: str = "", window: tuple[int, int] | None = None) -> dict:
+        """每天 24 小時的數值：功率取平均、累積用量算每小時增量、狀態與其他點位取每小時平均。
+        多個迴路相加或看功率／累積用量時，缺任何一個 15 分鐘或迴路就留空；累積值斷線恢復那一小時也留空。
+        """
         now = time.time()
-        t1 = self.q.day0(now) + DAY
-        t0 = t1 - days * DAY
-        cs = self.circuits_of(key)
+        off = self.q.off
+        if window is None:
+            t1 = self.q.day0(now) + DAY
+            t0 = t1 - days * DAY
+        else:
+            t0, t1 = window
+        d0, d1 = self.q.day0(t0), self.q.day0(t1 - 1) + DAY
+        q0 = (t0 + off + 3599) // 3600 * 3600 - off
+        end_h = min(t1, (int(now) + off) // 3600 * 3600 - off)      # 還沒結束的那一小時一律留空
+        return self.q._cached(("heat", key, quantity, d0, d1, q0, end_h), 60, lambda: self._heat(key, quantity, d0, d1, q0, end_h))
+
+    def _heat(self, key: str, quantity: str, d0: int, d1: int, q0: int, end_h: int) -> dict:
+        off = self.q.off
+        q_info = QUANTITIES.get(quantity) if quantity else None
         cells: dict[int, float] = {}
-        n: dict[int, int] = {}
-        sign = self.q.signs(key)
-        for c, s in self._kw15(cs, t0, int(now) // B15 * B15).items():
-            for t, v in s.items():
-                h = (t + self.q.off) // 3600 * 3600 - self.q.off
-                cells[h] = cells.get(h, 0) + sign[c] * v / 4
-                n[h] = n.get(h, 0) + 1
-        need = 4 * len(cs)
-        return {"days": [{"day": d, "holiday": self.is_holiday(d), "kw": [cells.get(t) if n.get(t, 0) >= need else None for t in range(d, d + DAY, 3600)]}
-                         for d in range(t0, t1, DAY)]}
+        if q0 < end_h:
+            if q_info and not q_info.counter and quantity != "power_kw":
+                # 運轉／故障狀態及其他點位（溫度、電壓、功因、流量等）：單一迴路或虛擬點位取每小時平均，不相加
+                s = self.store.series([f"{key}:{quantity}"], q0, end_h, 3600, off).get(f"{key}:{quantity}", {})
+                cells = {h: v[0] for h, v in s.items() if q0 <= h < end_h}
+            else:
+                cs = self.circuits_of(key) if key in self.q.groups else ([self.by[key]] if key in self.by else [])
+                sign = self.q.signs(key) if key in self.q.groups else {key: 1}
+                if cs:
+                    raw_cells: dict[int, float] = {}
+                    cnt: dict[int, int] = {}
+                    is_cnt = bool(q_info and q_info.counter)
+                    if is_cnt:
+                        c_fast = [c for c in cs if quantity in c.points and self.q._interval(c.id, quantity) <= B15]
+                        c_slow = [c for c in cs if quantity in c.points and self.q._interval(c.id, quantity) > B15]
+                        p_src = [c for c in cs if quantity == "energy_kwh" and quantity not in c.points and "power_kw" in c.points]
+                        cnt_q = quantity
+                    else:
+                        p_src = [c for c in cs if "power_kw" in c.points]
+                        c_fast = [c for c in cs if "power_kw" not in c.points and "energy_kwh" in c.points and self.q._interval(c.id, "energy_kwh") <= B15]
+                        c_slow = [c for c in cs if "power_kw" not in c.points and "energy_kwh" in c.points and self.q._interval(c.id, "energy_kwh") > B15]
+                        cnt_q = "energy_kwh"
+                    p_real = {f"{c.id}:power_kw": sign[c.id] for c in p_src if c.role != "virtual"}
+                    p_virt = [c for c in p_src if c.role == "virtual"]
+                    if p_real:
+                        for h, (s_val, m) in self.store.hourly_sum15(p_real, q0, end_h, off).items():
+                            raw_cells[h] = raw_cells.get(h, 0.0) + s_val / 4
+                            cnt[h] = cnt.get(h, 0) + m
+                    e_tail_from = q0
+                    e_fast_full = c_fast
+                    if len(c_fast) > 5 and end_h - q0 > 62 * DAY:
+                        e_real = {f"{c.id}:{cnt_q}": sign[c.id] for c in c_fast if c.role != "virtual"}
+                        if len(e_real) > 5:
+                            got_e, agg_end, fb = self.store.hourly_energy15(e_real, q0, end_h, off)
+                            if agg_end > q0:
+                                for h, (g_val, m) in got_e.items():
+                                    raw_cells[h] = raw_cells.get(h, 0.0) + g_val
+                                    cnt[h] = cnt.get(h, 0) + m
+                                e_tail_from = agg_end
+                                e_fast_full = [c for c in c_fast if f"{c.id}:{cnt_q}" in fb]
+                                e_fast_tail = [c for c in c_fast if f"{c.id}:{cnt_q}" not in fb]
+                            else:
+                                e_fast_tail = []
+                        else:
+                            e_fast_tail = []
+                    else:
+                        e_fast_tail = []
+                    step = 31 * DAY
+                    for a in range(q0, end_h, step):
+                        b = min(end_h, a + step)
+                        if p_virt:
+                            for pid, s in self.store.series([f"{c.id}:power_kw" for c in p_virt], a, b, B15, off).items():
+                                cid = pid.rsplit(":", 1)[0]
+                                for t, v in s.items():
+                                    if t + B15 <= b:
+                                        h = (t + off) // 3600 * 3600 - off
+                                        raw_cells[h] = raw_cells.get(h, 0.0) + sign[cid] * v[0] / 4
+                                        cnt[h] = cnt.get(h, 0) + 1
+                        if e_fast_full:
+                            for pid, s in self.store.energy_spans([f"{c.id}:{cnt_q}" for c in e_fast_full], a, b).items():
+                                cid = pid.rsplit(":", 1)[0]
+                                for t, (gain, prev) in s.items():
+                                    if t - prev <= B15:             # 跨過斷線累積的那一格不採用，讓恢復那一小時留空
+                                        h = (t + off) // 3600 * 3600 - off
+                                        raw_cells[h] = raw_cells.get(h, 0.0) + sign[cid] * gain
+                                        cnt[h] = cnt.get(h, 0) + 1
+                        if e_fast_tail and b > e_tail_from:
+                            ta = max(a, e_tail_from)
+                            for pid, s in self.store.energy_spans([f"{c.id}:{cnt_q}" for c in e_fast_tail], ta, b).items():
+                                cid = pid.rsplit(":", 1)[0]
+                                for t, (gain, prev) in s.items():
+                                    if t - prev <= B15:
+                                        h = (t + off) // 3600 * 3600 - off
+                                        raw_cells[h] = raw_cells.get(h, 0.0) + sign[cid] * gain
+                                        cnt[h] = cnt.get(h, 0) + 1
+                        if c_slow:
+                            for pid, s in self.store.energy_spans([f"{c.id}:{cnt_q}" for c in c_slow], a, b, 3600, off).items():
+                                cid = pid.rsplit(":", 1)[0]
+                                for h, (gain, prev_h) in s.items():
+                                    if prev_h == h - 3600:          # 讀取間隔比 15 分鐘長：這一小時和前一小時都有讀到才算
+                                        raw_cells[h] = raw_cells.get(h, 0.0) + sign[cid] * gain
+                                        cnt[h] = cnt.get(h, 0) + 4
+                    need = 4 * len(cs)
+                    cells = {h: v for h, v in raw_cells.items() if cnt.get(h, 0) >= need and q0 <= h < end_h}
+        return {"days": [{"day": d, "holiday": self.is_holiday(d), "kw": [cells.get(t) for t in range(d, d + DAY, 3600)]}
+                         for d in range(d0, d1, DAY)]}
 
     # ================================================================ 節能前後比較
     def daily(self, key: str, t0: int, t1: int) -> dict[int, float]:

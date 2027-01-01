@@ -46,7 +46,7 @@ class Quality:
                 else:
                     gaps.append((g0, g1))
             lost = min(sum(y - x for x, y in gaps), b - start)
-            d[p] = {"rate": 1 - lost / (b - start), "missing_s": lost, "gaps": gaps}
+            d[p] = {"rate": 1 - lost / (b - start), "missing_s": lost, "gaps": gaps, "start": start}
         return d
 
     def _measured(self, pids: list[str], t0: float, t1: float) -> dict[str, dict]:

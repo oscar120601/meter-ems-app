@@ -37,7 +37,7 @@ SNMP 設備（UPS、機房 PDU、網路型溫濕度計）
   在 CSV 填好「量測代號」和「迴路名稱」後：
   MeterEMS.exe snmp-import 點位.csv --name 案場名稱 --out sites\site.yaml
 
-REST API、資料庫的寫法見 https://github.com/oscar120601/meter-ems 的 README。
+REST API、資料庫的寫法見 https://github.com/oscar120601/meter-ems-app 的 README。
 
 查修與節能
   左邊選單的「異常迴路」列出可能接錯、讀不到或讀值怪的迴路，可以下載查修清單。
@@ -60,6 +60,12 @@ REST API、資料庫的寫法見 https://github.com/oscar120601/meter-ems 的 RE
 
 儀表板
   按「編輯」把小部件拖進版面，最後按「儲存」。大螢幕按「全螢幕」。
+  圖表右上角可以往前、往後翻一期，也可以切換成表格。
+  「一週疊圖」比較每天的用電，「負荷持續曲線」看有多少小時超過契約容量。
+
+點交總表
+  一個點位一列，列出設定、通訊狀態、最後讀值和近 7 天完整率，可以下載 Excel。
+  Excel 裡有設備位址，交給別人以前請先確認。檢視者看不到這一頁。
 
 資料品質與自動恢復
   「資料品質」頁列出缺資料的時段，以及換表、電度歸零的登記。

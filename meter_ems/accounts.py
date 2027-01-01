@@ -27,9 +27,9 @@ TRY_WINDOW, TRY_IP, TRY_NAME = 300, 10, 30           # 5 分鐘內每個 IP、�
 NAME = re.compile(r"[\w.@-]{1,40}")
 # 檢視者只能看，而且只能看這裡列的；新增的 API 沒有列進來就看不到，不會不小心開放
 VIEWER_WRITE = {"/api/table.xlsx"}                   # 把畫面上的表格轉成 Excel，不會改到資料
-VIEWER = {"/api/site", "/api/overview", "/api/live", "/api/series", "/api/idle", "/api/heat", "/api/compare", "/api/cost", "/api/cost/month", "/api/chiller", "/api/export",
-          "/api/report/idle", "/api/report/compare", "/api/report/cost", "/api/report/chiller", "/api/password",
-          "/api/dashboards", "/api/share", "/api/period", "/api/usage", "/api/demand", "/api/tree", "/api/report/tree", "/api/events", "/api/monthly", "/api/report/monthly"}
+VIEWER = {"/api/site", "/api/overview", "/api/live", "/api/series", "/api/idle", "/api/heat", "/api/duration", "/api/compare", "/api/cost", "/api/cost/month", "/api/chiller", "/api/export",
+          "/api/report/idle", "/api/report/compare", "/api/report/cost", "/api/report/chiller", "/api/report/tree", "/api/report/monthly", "/api/password",
+          "/api/dashboards", "/api/share", "/api/period", "/api/usage", "/api/demand", "/api/tree", "/api/events", "/api/monthly"}
 # 網頁只能執行自己的程式，就算有人把程式碼存進名稱或設定裡也跑不起來
 HEADERS = {"Content-Security-Policy": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'self'",
            "X-Content-Type-Options": "nosniff", "Referrer-Policy": "same-origin"}

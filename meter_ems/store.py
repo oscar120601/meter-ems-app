@@ -550,6 +550,337 @@ class Store:
         finally:
             c.close()
 
+    def net15(self, weights: dict[str, int], t0: int, t1: int) -> dict[int, tuple[float, int]]:
+        """多個非虛擬點位每 15 分鐘平均加權合計（支援扣掉下層電表）：{時間: (加權合計, 有幾個點位)}。只看 agg15。"""
+        w = {self.ids[p]: int(s) for p, s in weights.items() if p in self.ids and p not in self.virtual}
+        if not w or t0 >= t1:
+            return {}
+        marks = ",".join("?" * len(w))
+        c = self.reader()
+        try:
+            end = min(t1, self._rolled(c)[1])
+            if t0 >= end:
+                return {}
+            if all(s == 1 for s in w.values()):
+                sql = f"select ts, sum(avg), count(*) from agg15 where p in ({marks}) and ts>=? and ts<? group by ts"
+            else:
+                cte = "with w(p, s) as (values " + ",".join(f"({p},{s})" for p, s in w.items()) + ") "
+                sql = f"{cte}select a.ts, sum(a.avg*w.s), count(*) from agg15 a join w on w.p=a.p where a.p in ({marks}) and a.ts>=? and a.ts<? group by a.ts"
+            return {t: (v, n) for t, v, n in c.execute(sql, (*w, t0, end))}
+        finally:
+            c.close()
+
+    def first15(self, pids: list[str]) -> int | None:
+        """這些點位都有 15 分鐘資料（agg15）最早從什麼時候開始（取各點位最早時間的最大值）。不看 30、60 分鐘記錄。"""
+        expanded = list(dict.fromkeys(p for q in pids for p in (self.virtual[q].pids if q in self.virtual else [q])))
+        if not expanded or any(p not in self.ids for p in expanded):
+            return None
+        ids = [self.ids[p] for p in expanded]
+        has_virt = any(q in self.virtual for q in pids)
+        c = self.reader()
+        try:
+            rolled, end15 = self._rolled(c)
+            mins = []
+            for p in ids:
+                t = c.execute("select min(ts) from agg15 where p=? and ts<?", (p, end15)).fetchone()[0]
+                if has_virt:
+                    r = c.execute("select min(ts) from sample where p=? and ts>=?", (p, rolled)).fetchone()[0]
+                    if r is not None:
+                        b = r // B15 * B15
+                        t = b if t is None else min(t, b)
+                if t is None:
+                    return None
+                mins.append(t)
+            return max(mins) if mins else None
+        finally:
+            c.close()
+
+    def hourly_sum15(self, weights: dict[str, int], t0: int, t1: int, offset_s: int = 0) -> dict[int, tuple[float, int]]:
+        """多個非虛擬點位每 15 分鐘平均加權後按小時彙總：{小時: (15 分鐘加權值總和, 有幾格)}。
+        已彙總區段直接用 SQL 掃 agg15，未彙總尾段補上 sample；一年份百迴路約 1 秒、記憶體不到 100 MB。
+        """
+        w = {self.ids[p]: int(s) for p, s in weights.items() if p in self.ids and p not in self.virtual}
+        if not w or t0 >= t1:
+            return {}
+        marks, o = ",".join("?" * len(w)), offset_s
+        pos = all(v == 1 for v in w.values())
+        cte = "" if pos else "with w(p, s) as (values " + ",".join(f"({p},{s})" for p, s in w.items()) + ") "
+        c = self.reader()
+        try:
+            rolled, end15 = self._rolled(c)
+            t_end, s0 = min(t1, end15), max(t0, rolled)
+            out: dict[int, tuple[float, int]] = {}
+            if t0 < t_end:
+                if pos:
+                    sql = f"select (ts+{o})/3600*3600-{o} h, sum(avg), count(*) from agg15 where p in ({marks}) and ts>=? and ts<? group by h"
+                else:
+                    sql = f"{cte}select (a.ts+{o})/3600*3600-{o} h, sum(a.avg*w.s), count(*) from agg15 a join w on w.p=a.p where a.p in ({marks}) and a.ts>=? and a.ts<? group by h"
+                for h, v, n in c.execute(sql, (*w, t0, t_end)):
+                    out[h] = (v, n)
+            if s0 < t1:
+                no_dup = f" and not exists (select 1 from agg15 x where x.p=sample.p and x.ts=sample.ts/{B15}*{B15})" if rolled == 0 and out else ""
+                sub = f"select p, ts/{B15}*{B15} b, avg(v) a from sample where p in ({marks}) and ts>=? and ts<?{no_dup} group by p, b"
+                if pos:
+                    sql = f"select (b+{o})/3600*3600-{o} h, sum(a), count(*) from ({sub}) group by h"
+                else:
+                    sql = f"{cte}select (m.b+{o})/3600*3600-{o} h, sum(m.a*w.s), count(*) from ({sub}) m join w on w.p=m.p group by h"
+                for h, v, n in c.execute(sql, (*w, s0, t1)):
+                    a, m = out.get(h, (0.0, 0))
+                    out[h] = (a + v, m + n)
+            return out
+        finally:
+            c.close()
+
+    def hourly_energy15(self, weights: dict[str, int], t0: int, t1: int, offset_s: int = 0) -> tuple[dict[int, tuple[float, int]], int, set[str]]:
+        """大量非虛擬累積點位在已彙總區段（agg15）的每小時增量快算。
+        回傳 (已算好的 {小時: (加權增量, 格數)}, 快算到的整點, 需改走完整 energy_spans 的點位集合)。
+        若某點位在查詢期間有局部異常（換表事件、讀到 <=0 或讀數變小），只把出問題前後的少數小時
+        交給完整 energy_spans 重算，其他小時繼續快算；判斷不了範圍（例如一直是 0、整段都在跳、
+        異常區段過多或超過一半資料）則整顆交回完整算法。
+        """
+        id_map = {self.ids[p]: (p, int(s)) for p, s in weights.items() if p in self.ids and p not in self.virtual}
+        if not id_map or t0 >= t1:
+            return {}, t0, set(weights)
+        o = offset_s
+        c = self.reader()
+        try:
+            rolled, end15 = self._rolled(c)
+            agg_end = (min(t1, end15) + o) // 3600 * 3600 - o
+            if rolled == 0 or agg_end <= t0:
+                return {}, t0, set(weights)
+            marks = ",".join("?" * len(id_map))
+            # 有更早 trend 記錄需要補進來的點位交回完整算法
+            floor_ids = set(self._floors(c, list(id_map), t0))
+            # 1. 查出期間前後有登記換表／歸零事件的點位與時間
+            ev_by_id: dict[int, list[int]] = {}
+            for pid, ev_ts in c.execute(
+                f"select pt.id, m.ts from meter_event m join point pt on pt.pid=m.pid where pt.id in ({marks}) and m.ts>=? and m.ts<=? order by m.ts",
+                (*id_map, t0 - 86400, agg_end + 86400)):
+                ev_by_id.setdefault(pid, []).append(int(ev_ts))
+            # 2. 逐顆檢查：完全乾淨的走原本的快算 SQL；有局部異常的只重算出問題前後幾小時；太亂的整顆交回完整算法
+            tail_s0 = max(rolled, agg_end)
+            clean: dict[int, int] = {}
+            partial_ids: list[int] = []
+            full_bad_ids: set[int] = set(floor_ids)
+            for pid in id_map:
+                if pid in full_bad_ids:
+                    continue
+                if pid in ev_by_id:
+                    partial_ids.append(pid)
+                    continue
+                head = [r[0] for r in reversed(c.execute(
+                    "select last from agg15 where p=? and ts<? order by ts desc limit 3",
+                    (pid, t0 - B15)).fetchall())]
+                prev, bad = 0.0, False
+                for v in head:
+                    if v <= 0 or v < prev:
+                        bad = True
+                        break
+                    prev = v
+                if not bad:
+                    for (v,) in c.execute(
+                        "select last from agg15 where p=? and ts>=? and ts<? order by ts",
+                        (pid, t0 - B15, agg_end)):
+                        if v <= 0 or v < prev:
+                            bad = True
+                            break
+                        prev = v
+                if not bad:
+                    tail = [r[0] for r in c.execute(
+                        "select last from agg15 where p=? and ts>=? and ts<? order by ts asc limit 3",
+                        (pid, agg_end, end15)).fetchall()]
+                    tail += [r[0] for r in c.execute(
+                        "select v from sample where p=? and ts>=? order by ts asc limit 3",
+                        (pid, tail_s0)).fetchall()]
+                    for v in tail:
+                        if v <= 0 or v < prev:
+                            bad = True
+                            break
+                        prev = v
+                if bad:
+                    partial_ids.append(pid)
+                else:
+                    clean[pid] = id_map[pid][1]
+
+            # 3. 局部異常點位：逐顆定位異常區間，只對出問題前後幾小時呼叫 energy_spans，其餘小時直接快算
+            partial_out: dict[int, list] = {}       # {h: [weighted_gain, count]}
+            handled_partial = 0
+            for pid in partial_ids:
+                p_name, s = id_map[pid]
+                rows_p = c.execute(
+                    "select ts, last from agg15 where p=? and ts>=? and ts<? order by ts",
+                    (pid, t0 - B15, agg_end)).fetchall()
+                if not rows_p:
+                    full_bad_ids.add(pid)
+                    continue
+                n_rows = len(rows_p)
+                head_p = [r[0] for r in reversed(c.execute(
+                    "select last from agg15 where p=? and ts<? order by ts desc limit 3",
+                    (pid, t0 - B15)).fetchall())]
+                tail_p = [r[0] for r in c.execute(
+                    "select last from agg15 where p=? and ts>=? and ts<? order by ts asc limit 3",
+                    (pid, agg_end, end15)).fetchall()]
+                tail_p += [r[0] for r in c.execute(
+                    "select v from sample where p=? and ts>=? order by ts asc limit 3",
+                    (pid, tail_s0)).fetchall()]
+
+                bad_idx: list[tuple[int, int]] = []
+                prev, head_bad = 0.0, False
+                for v in head_p:
+                    if v <= 0 or v < prev:
+                        head_bad = True
+                    prev = v
+                if head_bad:
+                    bad_idx.append((0, 0))
+                for i, (_ts, v) in enumerate(rows_p):
+                    if v <= 0:
+                        bad_idx.append((i, i))
+                    elif v < prev:
+                        bad_idx.append((max(0, i - 1), i))
+                    prev = v
+                for v in tail_p:
+                    if v <= 0 or v < prev:
+                        bad_idx.append((n_rows - 1, n_rows - 1))
+                        break
+                    prev = v
+                if pid in ev_by_id:
+                    ts_only = [r[0] for r in rows_p]
+                    for ev_ts in ev_by_id[pid]:
+                        k = bisect_right(ts_only, ev_ts)
+                        bad_idx.append((max(0, k - 1), min(n_rows - 1, k)))
+
+                if not bad_idx:
+                    clean[pid] = s
+                    continue
+                # 每個異常區間左右各擴張至少 4 筆正且非遞減的資料（超過 _pairs 的視窗半徑），再對齊整點
+                bad_idx.sort()
+                merged_idx: list[list[int]] = []
+                for a, b in bad_idx:
+                    if merged_idx and a <= merged_idx[-1][1] + 1:
+                        merged_idx[-1][1] = max(merged_idx[-1][1], b)
+                    else:
+                        merged_idx.append([a, b])
+
+                windows: list[list[int]] = []
+                dirty_rows = 0
+                for a, b in merged_idx:
+                    lo = a
+                    ok_l = 0
+                    while lo > 0 and ok_l < 4:
+                        lo -= 1
+                        if rows_p[lo][1] > 0 and rows_p[lo][1] <= rows_p[lo + 1][1]:
+                            ok_l += 1
+                        else:
+                            ok_l = 0
+                    hi = b
+                    ok_r = 0
+                    while hi < n_rows - 1 and ok_r < 4:
+                        hi += 1
+                        if rows_p[hi][1] > 0 and rows_p[hi][1] >= rows_p[hi - 1][1]:
+                            ok_r += 1
+                        else:
+                            ok_r = 0
+                    dirty_rows += hi - lo + 1
+                    w0 = max(t0, (rows_p[lo][0] + o) // 3600 * 3600 - o)
+                    w1 = min(agg_end, (rows_p[hi][0] + o) // 3600 * 3600 - o + 2 * 3600)
+                    if w0 < w1:
+                        if windows and w0 <= windows[-1][1]:
+                            windows[-1][1] = max(windows[-1][1], w1)
+                        else:
+                            windows.append([w0, w1])
+
+                # 判斷不了範圍（太多區段或異常覆蓋超過一半資料，例如全 0 或整段亂跳）：整顆交回完整算法
+                if not windows or len(windows) > 16 or dirty_rows * 2 > n_rows:
+                    full_bad_ids.add(pid)
+                    continue
+
+                # 安全區段：從已讀出的 rows_p 直接快算
+                h_cnt: dict[int, int] = {}
+                h_end: dict[int, float] = {}
+                for ts, v in rows_p:
+                    h = (ts + o) // 3600 * 3600 - o
+                    h_cnt[h] = h_cnt.get(h, 0) + 1
+                    if (ts + o) % 3600 == 2700:
+                        h_end[h] = v
+                in_win = lambda h: any(a <= h < b for a, b in windows)
+                for h, cnt_h in h_cnt.items():
+                    if t0 <= h < agg_end and cnt_h == 4 and not in_win(h) and h in h_end and (h - 3600) in h_end:
+                        acc = partial_out.get(h)
+                        g_val = (h_end[h] - h_end[h - 3600]) * s
+                        if acc is None:
+                            partial_out[h] = [g_val, 4]
+                        else:
+                            acc[0] += g_val
+                            acc[1] += 4
+                # 異常區段：改走完整 energy_spans
+                for w0, w1 in windows:
+                    q_from = w0 // B15 * B15
+                    q_to = -(-w1 // B15) * B15
+                    spans = self.energy_spans([p_name], q_from, q_to).get(p_name, {})
+                    dh_gain: dict[int, float] = {}
+                    dh_cnt: dict[int, int] = {}
+                    for t, (gain, prev_t) in spans.items():
+                        if t - prev_t <= B15:
+                            dh = (t + o) // 3600 * 3600 - o
+                            if w0 <= dh < w1:
+                                dh_gain[dh] = dh_gain.get(dh, 0.0) + gain
+                                dh_cnt[dh] = dh_cnt.get(dh, 0) + 1
+                    for dh, hc in dh_cnt.items():
+                        if hc == 4:
+                            acc = partial_out.get(dh)
+                            g_val = dh_gain[dh] * s
+                            if acc is None:
+                                partial_out[dh] = [g_val, 4]
+                            else:
+                                acc[0] += g_val
+                                acc[1] += 4
+                handled_partial += 1
+
+            fallback = {p for i, (p, _) in id_map.items() if i in full_bad_ids} | {p for p in weights if p not in self.ids or p in self.virtual}
+            if not clean and not handled_partial:
+                return {}, t0, set(weights)
+
+            out: dict[int, tuple[float, int]] = {}
+            if clean:
+                c_marks = ",".join("?" * len(clean))
+                pos = all(s == 1 for s in clean.values())
+                exact_h = o % 3600 == 0
+                h_expr = "ts/3600" if exact_h else f"(ts+{o})/3600*3600-{o}"
+                q45 = "ts%3600=2700" if exact_h else f"(ts+{o})%3600=2700"
+                if pos:
+                    sql = f"""select {h_expr} h, count(*),
+                                     sum(case when {q45} then last end),
+                                     count(case when {q45} then 1 end)
+                              from agg15 where p in ({c_marks}) and ts>=? and ts<? group by h"""
+                else:
+                    cte = "with w(p, s) as (values " + ",".join(f"({p},{s})" for p, s in clean.items()) + ") "
+                    h_a = "a.ts/3600" if exact_h else f"(a.ts+{o})/3600*3600-{o}"
+                    q45_a = "a.ts%3600=2700" if exact_h else f"(a.ts+{o})%3600=2700"
+                    sql = f"""{cte}select {h_a} h, count(*),
+                                     sum(case when {q45_a} then a.last*w.s end),
+                                     count(case when {q45_a} then 1 end)
+                              from agg15 a join w on w.p=a.p where a.p in ({c_marks}) and a.ts>=? and a.ts<? group by h"""
+                rows = {(h * 3600 if exact_h else h): (n, end_v or 0.0, end_n) for h, n, end_v, end_n in c.execute(sql, (*clean, t0 - B15, agg_end))}
+                need_n, need_end = 4 * len(clean), len(clean)
+                for h, (n, end_v, end_n) in rows.items():
+                    if t0 <= h < agg_end and n == need_n and end_n == need_end:
+                        prev_row = rows.get(h - 3600)
+                        if prev_row and prev_row[2] == need_end:
+                            if handled_partial:
+                                acc = partial_out.get(h)
+                                if acc is not None and acc[1] == 4 * handled_partial:
+                                    out[h] = (end_v - prev_row[1] + acc[0], need_n + acc[1])
+                            else:
+                                out[h] = (end_v - prev_row[1], need_n)
+            else:
+                need_p = 4 * handled_partial
+                for h, (g_val, cnt_h) in partial_out.items():
+                    if cnt_h == need_p:
+                        out[h] = (g_val, cnt_h)
+            return out, agg_end, fallback
+        finally:
+            c.close()
+
     def thin(self, pids: list[str], t0: int, t1: int, part: float = 1) -> set[int]:
         """讀到的筆數不到平常一半的 15 分鐘格。斷線剛恢復時可能只讀到一兩筆，平均起來不是真的需量。
         part：要看的那一格目前過了幾成，用來判斷還沒結束的格。
@@ -580,6 +911,25 @@ class Store:
                 for p, t in c.execute(f"select id, (select min(ts) from {table} where p=point.id) from point"):
                     if t is not None and p in name:
                         out[name[p]] = min(t, out.get(name[p], t))
+            return out
+        finally:
+            c.close()
+
+    def latest_db(self, pids: list[str]) -> dict[str, tuple[int, float]]:
+        """逐點用主鍵找資料庫最後一筆 (ts, value)，sample 與 agg15 取較新的那一筆。"""
+        ids = [(p, self.ids[p]) for p in pids if p in self.ids]
+        if not ids:
+            return {}
+        c = self.reader()
+        try:
+            out: dict[str, tuple[int, float]] = {}
+            for p, i in ids:
+                sr = c.execute("select ts, v from sample where p=? order by ts desc limit 1", (i,)).fetchone()
+                ar = c.execute("select ts, last from agg15 where p=? order by ts desc limit 1", (i,)).fetchone()
+                if sr and (not ar or sr[0] >= ar[0]):
+                    out[p] = (int(sr[0]), float(sr[1]))
+                elif ar:
+                    out[p] = (int(ar[0]), float(ar[1]))
             return out
         finally:
             c.close()
@@ -621,9 +971,9 @@ class Store:
         """{點位: {時間: (增量, 筆數, 倒退次數)}}"""
         return {p: {t: v[:3] for t, v in s.items()} for p, s in self._increase(pids, t0, t1, bucket, offset_s).items()}
 
-    def energy_spans(self, pids: list[str], t0: int, t1: int) -> dict[str, dict[int, tuple[float, int]]]:
-        """{點位: {時間: (15 分鐘的增量, 從哪一格之後開始累計)}}。斷線後的第一格包含整段斷線期間的用電。"""
-        return {p: {t: (v[0], v[3] // B15 * B15) for t, v in s.items()} for p, s in self._increase(pids, t0, t1, B15, 0).items()}
+    def energy_spans(self, pids: list[str], t0: int, t1: int, bucket: int = B15, offset_s: int = 0) -> dict[str, dict[int, tuple[float, int]]]:
+        """{點位: {時間: (這一格的增量, 從哪一格之後開始累計)}}。斷線後的第一格包含整段斷線期間的用電。"""
+        return {p: {t: (v[0], (v[3] + offset_s) // bucket * bucket - offset_s) for t, v in s.items()} for p, s in self._increase(pids, t0, t1, bucket, offset_s).items()}
 
     def _increase(self, pids, t0, t1, bucket, o) -> dict[str, dict[int, tuple]]:
         fs = {p: self.virtual[p] for p in pids if p in self.virtual}

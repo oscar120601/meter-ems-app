@@ -8,7 +8,7 @@ const fromDate = (s) => Date.parse(s + 'T00:00:00Z') / 1000 - SITE.utc_offset_h 
 const nowS = () => Math.floor(Date.now() / 1000);
 const circuitOf = (id) => SITE.circuits.find((c) => c.id === id);
 const showErr = (el, e) => { el.innerHTML = `<section class="card"><p class="bad-t">${esc(e.message)}</p></section>`; };
-const groupOptions = (sel) => sourceOptions(sel);
+const groupOptions = (sel, onlyPower = false) => sourceOptions(sel, onlyPower);
 // 按「看趨勢」：帶著這個迴路跳到歷史趨勢
 function seeTrend(id, quantities) {
   if (isGroup(id)) { T.picked = []; toggle(id + ':power_kw'); T.quantity = 'power_kw'; T.by = 'q'; T.filter = ''; location.hash = 'trend'; return; }

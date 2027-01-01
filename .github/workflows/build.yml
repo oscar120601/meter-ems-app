@@ -1,8 +1,8 @@
 name: 測試與打包
-# 私人專案每月的免費額度有限，Windows 算 2 倍、Mac 約 10 倍，PR 不自動跑檢查（由審查時在本機跑完整測試），所以：
-#   合併到 main 且版本號還沒發佈過：跑 Linux、Windows、Mac、容器、資料庫，全過才發佈。
-#   合併到 main 但版本號已經發佈過：什麼都不跑。
-#   手動按「Run workflow」：預設只跑 Linux 測試和資料庫測試；勾「完整檢查」才加跑 Windows、Mac、容器。手動跑都不發佈。
+# 這個檔案同時存在私人專案（oscar120601/meter-ems）和公開專案（oscar120601/meter-ems-app），PR 不自動跑檢查（由審查時在本機跑完整測試），所以：
+#   推送到公開專案的 main 且版本號還沒發佈過：跑 Linux、Windows、Mac、容器、資料庫，全過才發佈；版本號已經發佈過就什麼都不跑。
+#   推送到私人專案的 main：不自動執行，避免消耗私人專案免費額度。
+#   手動按「Run workflow」：兩邊都保留；預設只跑 Linux 測試和資料庫測試；勾「完整檢查」才加跑 Windows、Mac、容器。手動跑都不發佈。
 on:
   push:
     branches: [main]
@@ -21,6 +21,7 @@ permissions:
   contents: read
 jobs:
   plan:
+    if: github.event_name == 'workflow_dispatch' || github.repository == 'oscar120601/meter-ems-app'
     runs-on: ubuntu-latest
     outputs:
       run: ${{ steps.see.outputs.run }}

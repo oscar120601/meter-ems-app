@@ -64,7 +64,7 @@ def test_everything_needs_login(app):
 
 
 # 業主帳號看得到的，逐項手寫；新增 API 時要想清楚該不該給業主，再加進來
-LOOK = {f"/api/{x}" for x in ("site", "overview", "live", "series", "idle", "heat", "compare", "cost", "cost/month", "chiller", "export", "tree", "events", "monthly", "dashboards", "dashboards/image/{name}",
+LOOK = {f"/api/{x}" for x in ("site", "overview", "live", "series", "idle", "heat", "duration", "compare", "cost", "cost/month", "chiller", "export", "tree", "events", "monthly", "dashboards", "dashboards/image/{name}",
                               "share", "period", "usage", "demand", "report/idle", "report/compare", "report/cost", "report/chiller", "report/tree", "report/monthly")}
 
 

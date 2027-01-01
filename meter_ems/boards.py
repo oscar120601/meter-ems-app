@@ -14,12 +14,13 @@ from typing import Annotated
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import FileResponse
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, ValidationInfo, field_validator
 
 from .files import write_text
 from .quantities import ELECTRIC, QUANTITIES
 from .store import B15
 from .tree import add_up, net
+from .units import choices
 
 FILE, IMAGES = "dashboards.json", "images"
 MAX_BOARDS, MAX_WIDGETS, MAX_OPTS, MAX_IMAGE, MAX_IMAGES = 60, 40, 20_000, 5_000_000, 100
@@ -44,8 +45,10 @@ class Widget(BaseModel):
 
     @field_validator("opts")
     @classmethod
-    def _clean(cls, o: dict) -> dict:
+    def _clean(cls, o: dict, info: ValidationInfo) -> dict:
         """顏色和上下限會直接放進網頁，格式不對的不收。"""
+        if info.data.get("type") == "mixed":
+            cls._mixed(o)
         for x in (o, *(p for p in o.get("points") or [] if isinstance(p, dict))):
             for k in ("warn", "bad", "low"):
                 if k in x and (isinstance(x[k], bool) or not isinstance(x[k], (int, float)) or not math.isfinite(x[k])):
@@ -62,6 +65,25 @@ class Widget(BaseModel):
         if "colors" in o:
             o["colors"] = [c for c in o["colors"] if isinstance(c, str) and HEX.fullmatch(c)][:6] if isinstance(o["colors"], list) else []
         return o
+
+    @staticmethod
+    def _mixed(o: dict) -> None:
+        """綜合圖的圖例名稱、顯示單位、資料點。不對的拿掉，圖照樣存得起來。"""
+        if not isinstance(o.get("dots", False), bool):
+            del o["dots"]
+        for p in o.get("points") or []:
+            if not isinstance(p, dict):
+                continue
+            if "name" in p:
+                name = " ".join(p["name"].split()) if isinstance(p["name"], str) else ""
+                if 0 < len(name) <= 40:
+                    p["name"] = name
+                else:
+                    del p["name"]
+            if "unit" in p:
+                q = QUANTITIES.get(str(p.get("key", "")).rsplit(":", 1)[-1])
+                if not q or q.states or p["unit"] not in [u[0] for u in choices(q.dim)[1:]]:       # 標準單位不用存
+                    del p["unit"]
 
 
 class Board(BaseModel):
@@ -409,10 +431,15 @@ def make_router(boards: Boards, fig: Figures, alerts, ex, send, chunks, write_xl
             if not head or len(head) > 200 or len(rows) > 50_000 or any(len(x) > len(head) for x in rows):
                 raise ValueError
             rows = [[v if v is None or isinstance(v, bool) or isinstance(v, (int, float)) and math.isfinite(v) else str(v)[:2000] for v in x] for x in rows]
+            extra = []
+            if "notes" in d and d["notes"] is not None:
+                if not isinstance(d["notes"], list) or len(d["notes"]) > 50 or any(not isinstance(x, list) or len(x) != 2 for x in d["notes"]):
+                    raise ValueError
+                extra = [[str(x[0])[:60], str(x[1])[:500]] for x in d["notes"]]
         except (ValueError, KeyError, TypeError):
             raise HTTPException(400, "表格內容不對") from None
         now = int(time.time())
-        info = [x for x in ex.notes(now, now) if x[0] != "期間"]
+        info = [x for x in ex.notes(now, now) if x[0] != "期間"] + extra
         return send(chunks(write_xlsx([("資料", head, rows), ("說明", None, info)])), name, "xlsx")
 
     return r

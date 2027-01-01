@@ -35,7 +35,7 @@
 
 其他指令（BACnet、OPC UA、SNMP、告警測試、備份還原、API 金鑰）和 Windows 版相同，
 把 MeterEMS.exe 換成 ./MeterEMS 即可，寫法見
-https://github.com/oscar120601/meter-ems 的 README。
+https://github.com/oscar120601/meter-ems-app 的 README。
 
 注意
   終端機視窗關掉就會停止收集。

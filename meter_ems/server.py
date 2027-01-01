@@ -1,6 +1,7 @@
 """網頁與唯讀 API。畫面只查資料庫，開再多瀏覽器也不會增加電表的通訊量。"""
 from __future__ import annotations
 
+import re
 import threading
 import time
 from pathlib import Path
@@ -16,7 +17,7 @@ from .accounts import Accounts, install
 from .alerts import Alerts
 from .analysis import Analysis
 from .api import Keys, make_router
-from .boards import PERIOD, Boards, Figures
+from .boards import PERIOD, Boards, Figures, check_window
 from .boards import make_router as boards_router
 from .chiller import Chillers
 from .config import Site
@@ -24,6 +25,8 @@ from .events import KINDS as EVENT_KINDS
 from .events import Events
 from .fixes import Fixes
 from .forecast import Forecast
+from .handover import Handover
+from .units import choices
 from .weather import Weather
 from .export import BUCKETS, CSV_CELLS, XLSX_CELLS, Exporter, TooBig, write_csv, write_xlsx
 from .quantities import QUANTITIES
@@ -147,6 +150,8 @@ def create_app(site: Site, store, collector, keys: Keys | None = None, backup=No
     vm = Virtuals(q)
     app.state.uptime = up = Uptime(store)
     qa = Quality(q, up)
+    ho = Handover(q, qa, collector, vm)
+    app.state.handover = ho
     ev = Events(q, qa)
     figures = Figures(q, an)
     monthly = Monthly(an, money, cool, qa, ev, fx)
@@ -173,7 +178,7 @@ def create_app(site: Site, store, collector, keys: Keys | None = None, backup=No
         return {
             "title": site.title, "name": site.name, "demo": site.demo, "version": __version__, "utc_offset_h": site.utc_offset_h,
             "categories": q.categories, "work_hours": site.work_hours, "raw_days": site.raw_days, "trend_min": site.trend_min, "carbon_factor": site.carbon_factor,
-            "quantities": {k: {"name": v.name, "unit": v.unit, "group": v.group, "digits": v.digits, "counter": v.counter, "use": v.use, "states": v.states}
+            "quantities": {k: {"name": v.name, "unit": v.unit, "group": v.group, "digits": v.digits, "counter": v.counter, "use": v.use, "states": v.states, "dim": v.dim, "units": [] if v.states else choices(v.dim)}
                            for k, v in QUANTITIES.items()},
             "circuits": [{"id": c.id, "name": c.name, "category": c.category, "area": c.area, "role": c.role,
                           "device": c.device.id if c.device else "", "quantities": list(c.points), **({"text": c.text} if c.role == "virtual" else listed(c))} for c in list(q.by.values())],
@@ -322,6 +327,10 @@ def create_app(site: Site, store, collector, keys: Keys | None = None, backup=No
         return {"now": time.time(), "lines": [w.status() for w in collector.workers],
                 "devices": [d for w in collector.workers for d in w.device_status()]}
 
+    @app.get("/api/handover")
+    def handover():
+        return ho.report()
+
     # ---------- 分析 ----------
     def span(start: int, end: int, days: int = 800):
         if not 0 < end - start <= days * 86400:
@@ -345,8 +354,34 @@ def create_app(site: Site, store, collector, keys: Keys | None = None, backup=No
         return an.idle(days, a, b)
 
     @app.get("/api/heat")
-    def heat(key: str = "total", days: int = Query(14, ge=1, le=62)):
-        return an.heat(known(key), days)
+    def heat(key: str = "total", days: int = Query(14, ge=1, le=62), quantity: str = "", start: str | None = Query(None, alias="from"), end: str | None = Query(None, alias="to")):
+        key = known(key)
+        window = None
+        if start is not None or end is not None:
+            if not all(x and re.fullmatch(r"\d{1,12}", x) for x in (start, end)):
+                raise HTTPException(400, "開始和結束時間要一起給，而且要是數字")
+            window = (int(start), int(end))
+            check_window(window[0], window[1], q.day0(time.time()))
+        if quantity:
+            if quantity not in QUANTITIES:
+                raise HTTPException(400, "沒有這種量測項目")
+            if key in q.groups:
+                if quantity not in ("power_kw", "energy_kwh"):
+                    raise HTTPException(400, "合計只能選有效功率或正向電能")
+            elif quantity not in an.by[key].points:
+                raise HTTPException(400, "這個迴路沒有這個點位")
+        return an.heat(key, days, quantity, window)
+
+    @app.get("/api/duration")
+    def duration(key: str = "total", start: str | None = Query(None, alias="from"), end: str | None = Query(None, alias="to")):
+        key = known(key)
+        if not all(x and re.fullmatch(r"\d{1,12}", x) for x in (start, end)):
+            raise HTTPException(400, "開始和結束時間要一起給，而且要是數字")
+        t0, t1 = int(start), int(end)
+        check_window(t0, t1, q.day0(time.time()))
+        if not q.demand_pieces(key):
+            raise HTTPException(400, "這個對象沒有有效功率點位" if key in q.groups else "這個迴路沒有有效功率點位")
+        return money.duration(key, t0, t1)
 
     @app.get("/api/compare")
     def compare(key: str, b0: int, b1: int, a0: int, a1: int, temp: str = ""):

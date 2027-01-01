@@ -1,6 +1,6 @@
 'use strict';
 // 登入、帳號與權限
-const HIDE = {engineer: ['setup'], viewer: ['setup', 'forecast', 'issues', 'quality', 'fix', 'virtual', 'alerts', 'comm', 'settings']};           // 只是不顯示；真正的權限在伺服器端檢查
+const HIDE = {engineer: ['setup'], viewer: ['setup', 'forecast', 'issues', 'quality', 'fix', 'virtual', 'alerts', 'comm', 'handover', 'settings']};           // 只是不顯示；真正的權限在伺服器端檢查
 const allowed = (id) => !!PAGES[id] && !(ME.user && (HIDE[ME.user.role] || []).includes(id));
 async function post(path, body) {
   let r;
@@ -58,7 +58,7 @@ async function accountPage(alive) {
   if (!alive()) return;
   const roles = (v) => Object.entries(ME.roles).map(([k, n]) => `<option value="${k}" ${k === v ? 'selected' : ''}>${n}</option>`).join('');
   $('#view').innerHTML = `${admin ? `<section class="card"><h2>帳號</h2><div class="scroll"><table class="stack"><thead><tr><th scope="col">帳號</th><th scope="col">權限</th><th scope="col">建立時間</th><th scope="col">動作</th></tr></thead><tbody id="users"></tbody></table></div><p role="status" id="u-msg"></p>
-  <ul class="muted" style="margin:0;padding-left:20px"><li>管理者：全部功能，也能管理帳號和還原設定。</li><li>工程人員：其他功能都能用，包含數值修正；不能用設定精靈。</li><li>檢視者：總覽、歷史趨勢、用電分析、匯出。看不到用電預測、異常迴路、資料品質、數值修正、告警與備份、點位與通訊、設定紀錄，適合給業主。</li></ul></section>` : ''}
+  <ul class="muted" style="margin:0;padding-left:20px"><li>管理者：全部功能，也能管理帳號和還原設定。</li><li>工程人員：其他功能都能用，包含數值修正；不能用設定精靈。</li><li>檢視者：總覽、歷史趨勢、用電分析、匯出。看不到用電預測、異常迴路、資料品質、數值修正、告警與備份、點位與通訊、點交總表、設定紀錄，適合給業主。</li></ul></section>` : ''}
   <div class="row">${admin ? `<section class="card half"><h2>新增帳號</h2><form class="form tools" id="u-new" style="align-items:stretch"><label>帳號<input name="name" autocomplete="off" maxlength="40" required></label><label>權限<select name="role">${roles('viewer')}</select></label>${NEW_PW()}<button type="submit" class="main">新增</button><p role="status"></p></form></section>` : ''}
   <section class="card half"><h2>更換我的密碼</h2><form class="form tools" id="u-pw" style="align-items:stretch"><label>目前的密碼<input type="password" name="old" autocomplete="current-password" required></label>${NEW_PW()}<button type="submit" class="main">更換密碼</button><p role="status"></p></form></section></div>`;
   onSubmit($('#u-pw'), async (d) => { twice(d); await post('password', {old: d.old, new: d.password}); return '已更換，其他裝置要重新登入'; });

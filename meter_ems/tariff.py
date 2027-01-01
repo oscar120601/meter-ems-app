@@ -172,7 +172,7 @@ class Cost:
     def _load_now(self, n):
         now, first, out = int(time.time()) // B15 * B15, None, []
         for t0, t1, name in self._months(n):
-            get = lambda: self._load_month(t0, min(t1, now))         # 進行中的那一格還沒滿，和月報一樣不算
+            get = lambda t0=t0, t1=t1: self._load_month(t0, min(t1, now), t1, now)         # 進行中的那一格還沒滿，和月報一樣不算
             m = self.q._cached(("cost-month", t0), DAY, get) if t1 + 3600 < now else get()       # 結束的月份不會再變，不必每次重算
             if not m["cells"] and not m["kwh"]:
                 continue
@@ -181,12 +181,9 @@ class Cost:
             out.append(m | {"month": name, "from": t0, "to": t1, "done": t1 <= now, "coverage": len(m["full"]) / max(1, (min(t1, now) - t0) // B15), "whole": first <= t0})
         return out
 
-    def _load_month(self, t0: int, t1: int) -> dict:
+    def _load_month(self, t0: int, t1: int, m1: int | None = None, now: int | None = None) -> dict:
         cs = [c for c in self.q.power_circuits if "power_kw" in c.points]
-        pids = [f"{c.id}:power_kw" for c in cs]
-        total, thin = self.store.total15(pids, t0, t1), self.store.thin(pids, t0, t1)
-        # 有迴路缺資料、或斷線剛恢復只讀到一兩筆的那一格，算不出真的需量
-        full = {t: max(0.0, v) for t, (v, k) in sorted(total.items()) if k >= len(cs) and t not in thin}
+        full, cells = self.q.demand_month("total", t0, m1 or t1, now=t1 if now is None else now)
         # 只有總表的無效功率能代表整戶；分路相加看不到變壓器和總電容器
         mains = bool(cs) and all(c.role == "main" and "reactive_kvar" in c.points for c in cs)
         kvar = self.store.total15([f"{c.id}:reactive_kvar" for c in cs], t0, t1) if mains else {}
@@ -197,7 +194,7 @@ class Cost:
         for s in use.values():
             for t, x in s.items():
                 kwh[t] = kwh.get(t, 0.0) + x
-        return {"cells": sorted(total), "full": full, "kwh": {t: max(0.0, x) for t, x in kwh.items()}, "guess_kwh": guess,
+        return {"cells": cells, "full": full, "kwh": {t: max(0.0, x) for t, x in kwh.items()}, "guess_kwh": guess,
                 "pf": p / math.hypot(p, v) if p > 0 and len(both) >= .9 * len(full) else self.tariff.pf}
 
     def _use(self, circuits, t0: int, t1: int) -> tuple[dict[str, dict[int, float]], float]:
@@ -373,3 +370,117 @@ class Cost:
         return {"month": name, "from": m["from"], "to": m["to"], "contract_kw": contract, "max_kw": cells.get(top), "max_at": top, "max_period": period(top) if top is not None else None,
                 "over_count": len(over), "over": [{"t": t, "kw": v, "limit": lim, "period": period(t)} for t, v, lim in over[:limit]], "over_days": len({self.q.day0(t) for t, _, _ in over}),
                 "days": sorted(days.items()), "who": who[:8], "who_total": sum(x["kw"] for x in who), "rows": rows}
+
+    # ---------------------------------------------------------------- 負荷持續曲線
+    def _month_spans(self, t0: int, t1: int) -> list[tuple[int, int]]:
+        """涵蓋 [t0, t1) 的所有曆月 [(月起, 下月起)]（依案場時區）。"""
+        d = datetime.fromtimestamp(t0, self.tz)
+        y, m, out = d.year, d.month, []
+        while True:
+            a = int(datetime(y, m, 1, tzinfo=self.tz).timestamp())
+            if a >= t1:
+                break
+            ny, nm = (y + 1, 1) if m == 12 else (y, m + 1)
+            b = int(datetime(ny, nm, 1, tzinfo=self.tz).timestamp())
+            out.append((a, b))
+            y, m = ny, nm
+        return out
+
+    def duration(self, key: str, t0: int, t1: int, now: int | None = None) -> dict:
+        """負荷持續曲線：共用電費頁的曆月 15 分鐘需量規則，計算超過與接近契約的時數與曲線。"""
+        now_b15 = (int(time.time()) if now is None else int(now)) // B15 * B15
+        cell_start = ((t0 + B15 - 1) // B15) * B15
+        cell_end = min(t1, now_b15) // B15 * B15
+        cells: dict[int, float] = {}
+        if cell_start < cell_end:
+            for m0, m1 in self._month_spans(cell_start, cell_end):
+                full, _ = self.q.demand_month(key, m0, m1, now=now_b15)
+                if m0 >= cell_start and m1 <= cell_end:
+                    cells.update(full)
+                else:
+                    for t, v in full.items():
+                        if cell_start <= t < cell_end:
+                            cells[t] = v
+        ps = self.q.demand_pieces(key)
+        pids = list(dict.fromkeys(f"{x}:power_kw" for i, minus in ps for x in (i, *minus)))
+        first_db = self.store.first15(pids)
+        n = len(cells)
+        have_h = n / 4
+        elapsed_cells = max(0, (cell_end - cell_start) // B15)
+        if first_db is None or first_db >= cell_end:
+            first, missing_h, coverage = None, 0.0, 0.0
+        else:
+            first = first_db
+            eff_start = max(cell_start, first_db)
+            expected = max(0, (cell_end - eff_start) // B15)
+            missing_h = max(0, expected - n) / 4
+            coverage = n / elapsed_cells if elapsed_cells > 0 else 0.0
+        max_kw: float | None = None
+        max_at: int | None = None
+        for t, v in cells.items():
+            if max_kw is None or v > max_kw:
+                max_kw, max_at = v, t
+        contract_info = None
+        if key == "total" and self.site.contract_kw:
+            ck = float(self.site.contract_kw)
+            r = self.rates()
+            semi, sat, off_kw = r.extra
+            has_extra = any(r.extra)
+            room = {PEAK: ck, SEMI: ck + semi, SAT: ck + semi + sat, OFF: ck + semi + sat + off_kw}
+            ratio = self.site.alerts.contract_ratio if self.site.alerts else 0.95
+            over_n = near_n = 0
+            if not has_extra:
+                near_lim = ck * ratio
+                for v in cells.values():
+                    if v > ck:
+                        over_n += 1
+                        near_n += 1
+                    elif v >= near_lim:
+                        near_n += 1
+            else:
+                off = self.q.off
+                day_cache: dict[int, list[str]] = {}
+                for t, v in cells.items():
+                    d, rem = divmod(t + off, DAY)
+                    ps_day = day_cache.get(d)
+                    if ps_day is None:
+                        ps_day = day_cache[d] = r.day_periods(date(1970, 1, 1) + timedelta(days=d))
+                    lim = room[ps_day[rem // 3600]]
+                    if v > lim:
+                        over_n += 1
+                        near_n += 1
+                    elif v >= lim * ratio:
+                        near_n += 1
+            contract_info = {"regular_kw": ck, "ratio": ratio, "over_h": over_n / 4, "near_h": near_n / 4, "has_extra": has_extra}
+        vals = sorted(cells.values(), reverse=True)
+        table: list[list] = []
+        curve: list[list] = []
+        if n:
+            for p in (0, 0.5, 1, 2, 5, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100):
+                if p == 0:
+                    table.append([0, 0.0, vals[0]])
+                else:
+                    idx = min(n - 1, max(0, math.ceil(n * p / 100) - 1))
+                    table.append([p, round(have_h * p / 100, 4), vals[idx]])
+            if n < 500:
+                ks = range(1, n + 1)
+            else:
+                picked = {1, n}
+                for i in range(1, 497):
+                    picked.add(max(1, min(n, round(i * n / 497))))
+                ks = sorted(picked)
+            curve = [[0.0, vals[0]]] + [[round(k * 100 / n, 4), vals[k - 1]] for k in ks]
+        warnings: list[str] = []
+        if key == "total":
+            if self.q.power_circuits != self.q.total_circuits:
+                warnings.append("總表沒有功率，改用" + ("有功率的總表" if any(c.role == "main" for c in self.q.power_circuits) else "分路加總") + "，需量會比實際低")
+            elif n0 := sum("power_kw" not in c.points for c in self.q.total_circuits):
+                warnings.append(f"有 {n0} 個迴路只有度數、沒有功率，需量沒有算到")
+            if bool(self.q.total_circuits) and self.q.total_circuits[0].role != "main":
+                warnings.append("案場沒有總表，用分路加總。沒裝電表的負載和變壓器損失沒有算到，實際需量會比較高")
+        return {
+            "key": key, "name": self.q.key_name(key), "from": t0, "to": t1, "from_cell": cell_start, "to_cell": cell_end,
+            "cells": n, "have_h": have_h, "missing_h": missing_h, "coverage": coverage, "first": first,
+            "max_kw": max_kw, "max_at": max_at,
+            "contract": contract_info, "curve": curve, "table": table, "warnings": warnings,
+        }

@@ -6,7 +6,7 @@ PAGES.boards = (() => {
     boards: [], can: false, id: null, cat: '', draft: null, fresh: false, cur: null,
     views: new Map(), openViews: new Set(), zooms: new Map(), link: false,
     undo: new L.UndoStack(), grid: null, tick: 0, turn: 0, seen: 0, kiosk: false, pages: false,
-    dragCleanup: null, tmp: null,                  // tmp：看的人臨時換的整頁時間 {id, span}，離開就不留
+    dragCleanup: null, tmp: null, flip: null, flipTimer: 0, // tmp：臨時整頁時間 {id, span}；flip：整頁翻期 {id, base, hint}，離開就不留
   };
   const NARROW = 700, CELL = 60;
   const el = (html) => { const t = document.createElement('template'); t.innerHTML = html.trim(); return t.content.firstElementChild; };
@@ -27,7 +27,13 @@ PAGES.boards = (() => {
   // ---------------------------------------------------------------- 整頁時間
   const pageSpan = () => B.draft ? B.draft.span || '' : B.tmp && B.cur && B.tmp.id === B.cur.id ? B.tmp.span : B.cur?.span || '';
   const curPage = () => Zoom.pageRange(pageSpan());
-  const outerOf = (w) => curPage() && W.follows(w) ? () => { const p = curPage(); return [p.from, p.to]; } : null;
+  const outerOf = (w, getFlip = null, getActual = null) => {
+    const p = curPage();
+    if (p && W.follows(w)) return () => { const q = curPage(); return q ? [q.from, q.to] : null; };
+    const fl = getFlip?.();
+    if (fl) return () => { const wn = W.windowOf(w, null, getFlip(), null, nowS(), getActual?.() || null); return wn.from != null ? [wn.from, wn.to] : null; };
+    return null;
+  };
   function pageInfo() {
     const p = curPage(); if (!p) return '各小部件用自己的時間';
     const y = (t) => toDate(t).replaceAll('-', '/'), last = y(p.end - 1), open = p.end > nowS();
@@ -38,28 +44,97 @@ PAGES.boards = (() => {
     const opts = [['', '各小部件自己的時間'], ...Object.entries(Zoom.PAGE_NAMES)].map(([k, n]) => `<option value="${k}" ${k === now ? 'selected' : ''}>${n}${mark(k)}</option>`).join('');
     const back = def && def.includes('~') && now !== def ? `<option value="${esc(def)}">${esc(Zoom.pageRange(def)?.name || '自訂日期')}（預設）</option>` : '';
     const [a, b] = custom ? now.split('~') : ['', ''], today = toDate(nowS());
-    return `<div class="b-time"><label>整頁時間<select id="b-span">${opts}${back}<option value="custom" ${custom ? 'selected' : ''}>自訂日期</option></select></label>
-      <span class="b-days" ${custom ? '' : 'hidden'}><label>從<input type="date" id="b-from" value="${esc(a)}" max="${today}"></label><label>到<input type="date" id="b-to" value="${esc(b)}" max="${today}"></label></span><span class="muted" id="b-tinfo" role="status">${esc(pageInfo())}</span></div>`;
+    const showFlip = !B.draft && !B.kiosk && !!now;
+    const canNext = showFlip && Zoom.canFlipNext(now);
+    const flipped = showFlip && B.flip && B.flip.id === B.cur?.id && B.flip.base !== now;
+    const backLabel = flipped ? `回到${Zoom.PAGE_NAMES[B.flip.base] || '原本的日期'}` : '';
+    return `<div class="b-time">${showFlip ? '<button type="button" class="b-step" id="b-prev" aria-label="往前一期" title="往前一期">‹</button>' : ''}<label>整頁時間<select id="b-span">${opts}${back}<option value="custom" ${custom ? 'selected' : ''}>自訂日期</option></select></label>${showFlip ? `<button type="button" class="b-step" id="b-next" aria-label="往後一期" title="往後一期" ${canNext ? '' : 'disabled'}>›</button>` : ''}
+      <span class="b-days" ${custom ? '' : 'hidden'}><label>從<input type="date" id="b-from" value="${esc(a)}" max="${today}"></label><label>到<input type="date" id="b-to" value="${esc(b)}" max="${today}"></label></span>${flipped ? `<button type="button" class="b-back text" id="b-back">${esc(backLabel)}</button>` : ''}<span class="muted" id="b-tinfo" role="status">${esc(pageInfo())}</span></div>`;
   };
+  function fitHead(head) {
+    if (!head || B.draft || B.kiosk) return;
+    const xs = [...head.querySelectorAll('.w-act > .w-x')].filter((b) => !b.hidden);
+    const dl = head.querySelector('.w-dl'), sum = dl?.querySelector('summary');
+    if (!xs.length) {
+      head.classList?.remove('compact');
+      if (sum) { sum.innerHTML = ICONS.download; sum.setAttribute('aria-label', '下載'); sum.title = '下載'; }
+      return;
+    }
+    const coarse = typeof matchMedia === 'function' && matchMedia('(pointer:coarse),(max-width:900px)').matches;
+    const btnW = coarse ? 44 : 30, gap = coarse ? 0 : 4;
+    const pad = parseFloat(getComputedStyle(head).paddingLeft || '14') + parseFloat(getComputedStyle(head).paddingRight || '14');
+    const avail = (head.clientWidth || 0) - pad;
+    const totalBtns = xs.length + 2; // 加上下載／更多與放大兩顆
+    const need = totalBtns * btnW + (totalBtns - 1) * gap + 8;
+    const fold = avail > 0 && avail - need < 120;
+    head.classList?.toggle('compact', fold);
+    if (sum) {
+      sum.innerHTML = fold ? ICONS.more : ICONS.download;
+      sum.setAttribute('aria-label', fold ? '更多' : '下載');
+      sum.title = fold ? '更多' : '下載';
+    }
+  }
+  function syncCardHead(node, w) {
+    const head = node?.querySelector('.w-head'), v = B.views.get(w.id);
+    if (!head || B.draft || !v) return;
+    const p = curPage(), fi = W.flipInfo(w, p, v.flip);
+    const sp = head.querySelector('.w-span'), bk = head.querySelector('[data-a=back]');
+    const txt = p || fi.flipped ? W.timeText(w, p, v.flip, null, v.actual) : '';
+    if (sp) { if (sp.textContent !== txt) { sp.textContent = txt; sp.title = txt && p && W.follows(w) ? `${txt}（整頁時間）` : txt; } sp.hidden = !txt; }
+    if (bk) { bk.textContent = fi.backText; bk.hidden = !fi.flipped; }
+    head.querySelectorAll('[data-a=prev]').forEach((b) => { b.hidden = !fi.show; b.disabled = !fi.canPrev; b.title = fi.why || '往前一期'; b.setAttribute('aria-label', fi.why || '往前一期'); });
+    head.querySelectorAll('[data-a=next]').forEach((b) => { b.hidden = !fi.show; b.disabled = !fi.canNext; b.title = fi.why || '往後一期'; b.setAttribute('aria-label', fi.why || '往後一期'); });
+    const tLabel = v.asTable ? '看圖' : '看表格';
+    head.querySelectorAll('[data-a=tbl]').forEach((b) => {
+      b.title = tLabel; b.setAttribute('aria-label', tLabel); b.setAttribute('aria-pressed', String(!!v.asTable));
+      if (b.classList.contains('w-ico')) b.innerHTML = v.asTable ? ICONS.chart : ICONS.table;
+      else b.textContent = tLabel;
+    });
+    fitHead(head);
+  }
   function syncTimes() {
-    const i = $('#b-tinfo'), p = curPage(); if (i && !i.classList.contains('bad-t') && i.textContent !== pageInfo()) i.textContent = pageInfo();
+    const i = $('#b-tinfo'); if (i && !i.classList.contains('bad-t') && i.textContent !== pageInfo()) i.textContent = pageInfo();
     document.querySelectorAll('#b-grid .grid-stack-item[gs-id]').forEach((n) => {
-      const x = n.querySelector('.w-span'), w = B.cur?.widgets.find((y) => y.id === n.getAttribute('gs-id')); if (!x || !w) return;
-      const t = p ? W.timeText(w, p) : ''; if (x.textContent !== t) { x.textContent = t; x.title = t && W.follows(w) ? `${t}（整頁時間）` : t; } x.hidden = !t;
+      const w = B.cur?.widgets.find((y) => y.id === n.getAttribute('gs-id'));
+      if (w) syncCardHead(n, w);
     });
   }
-  function setSpan(span) {
-    if (B.draft) B.draft.span = span; else B.tmp = span === (B.cur.span || '') ? null : {id: B.cur.id, span};
+  function reloadFollowing() {
+    const p = curPage();
+    B.cur?.widgets.forEach((w) => {
+      const v = B.views.get(w.id), z = B.zooms.get(w.id); if (!v) return;
+      const follow = TYPES[w.type]?.page && W.follows(w);
+      if (p && follow && v.flip) { v.flip = null; v.actual = null; }
+      if (z) { z.history.clear(); z.outer = outerOf(w, () => v.flip, () => v.actual); z.fixed = !W.LINES.has(w.type) || !!v.window().fixed; z.syncUI(); }
+      if (follow || z) { v.el.classList.add('loading'); v.renew(); }
+    });
+    syncTimes();
+  }
+  function refreshPageBar() {
     const box = document.querySelector('.b-time'), had = document.activeElement?.id;
     if (box) { box.replaceWith(el(pageBar())); wireSpan(); if (had) document.getElementById(had)?.focus(); }
     syncTimes();
-    const p = curPage();
-    B.cur.widgets.forEach((w) => {
-      const v = B.views.get(w.id), z = B.zooms.get(w.id); if (!v) return;
-      const follow = TYPES[w.type]?.page && W.follows(w);
-      if (z) { z.history.clear(); z.outer = outerOf(w); z.fixed = !W.LINES.has(w.type) || !!(p && follow && p.fixed); z.syncUI(); }
-      if (follow || z) v.renew();
-    });
+  }
+  function setSpan(span, opts = {}) {
+    clearTimeout(B.flipTimer); B.flipTimer = 0;
+    if (!opts.keepFlip) B.flip = null;
+    if (B.draft) B.draft.span = span; else B.tmp = span === (B.cur.span || '') ? null : {id: B.cur.id, span};
+    refreshPageBar();
+    if (opts.debounce) {
+      B.cur?.widgets.forEach((w) => { const v = B.views.get(w.id); if (v && TYPES[w.type]?.page && W.follows(w)) v.el.classList.add('loading'); });
+      B.flipTimer = setTimeout(() => { B.flipTimer = 0; reloadFollowing(); }, 300);
+    } else reloadFollowing();
+  }
+  function flipPage(dir) {
+    const cur = pageSpan();
+    if (!cur || !B.cur || B.draft || B.kiosk) return;
+    const now = nowS(), off = SITE.utc_offset_h * 3600;
+    if (!B.flip || B.flip.id !== B.cur.id) B.flip = {id: B.cur.id, base: cur, hint: Zoom.spanHint(cur, now, off)};
+    const next = Zoom.flipSpan(cur, dir, now, off, B.flip.hint, B.flip.base);
+    if (!next || next === cur) return;
+    const back = next === B.flip.base;
+    if (back) B.flip = null;
+    setSpan(next, {keepFlip: !back, debounce: true});
   }
   function wireSpan() {
     const s = $('#b-span'); if (!s) return;
@@ -74,6 +149,10 @@ PAGES.boards = (() => {
       info.className = bad ? 'bad-t' : 'muted'; info.textContent = bad ? bad + '，圖還是原本的期間' : pageInfo();
       if (!bad) setSpan(`${f.value}~${t.value}`);
     };
+    const prev = $('#b-prev'), next = $('#b-next'), back = $('#b-back');
+    if (prev) prev.onclick = () => flipPage(-1);
+    if (next) next.onclick = () => flipPage(1);
+    if (back) back.onclick = () => { if (B.flip) setSpan(B.flip.base); };
   }
 
   // ---------------------------------------------------------------- 顏色
@@ -159,13 +238,13 @@ PAGES.boards = (() => {
     d.showModal();
     return d;
   }
-  async function saveAs(kind, cfg, model, look, tell, range = null, page = null) {
+  async function saveAs(kind, cfg, model, look, tell, range = null, page = null, flip = null, actual = null, asTable = null) {
     try {
       tell('產生檔案中…');
-      if (kind === 'png') await W.png(cfg, look, range, page);
+      if (kind === 'png') await W.png(cfg, look, range, page, flip, asTable);
       else {
         if (!model || !model.table) throw new Error('這個部件沒有可以下載的數據');
-        await W[kind](cfg, model, range, page);
+        await W[kind](cfg, model, range, page, flip, actual);
       }
       tell('已下載', 'good');
     } catch (e) { tell(e instanceof TypeError ? '連不到收集主機' : e.message, 'bad-t'); }
@@ -174,24 +253,60 @@ PAGES.boards = (() => {
     if (B.kiosk || !W.ZOOMABLE.has(w.type)) return null;
     const isTrend = W.LINES.has(w.type);
     const span = W.SEC[(w.opts && w.opts.range) || '24h'] || 86400;
-    const outer = outerOf(w);
+    const outer = outerOf(w, opts.getFlip, opts.getActual);
+    const wn = W.windowOf(w, curPage(), opts.getFlip?.() || null);
     return new Zoom.View({
-      span, outer, daily: !isTrend, fixed: !isTrend || !!(outer && curPage().fixed), snap: isTrend ? 0 : 86400, minSpan: isTrend ? 300 : 86400,
+      span, outer, daily: !isTrend, fixed: !isTrend || !!wn.fixed, snap: isTrend ? 0 : 86400, minSpan: isTrend ? 300 : 86400,
       group: opts.group ?? (isTrend ? 'board-trend' : null),
       linked: opts.group === null ? null : () => B.link,
     });
   }
+  function applyWidgetFlip(v, z, w, nextFlip, sync) {
+    v.flip = nextFlip;
+    v.actual = null;
+    if (z) {
+      z.history.clear();
+      z.outer = outerOf(w, () => v.flip, () => v.actual);
+      z.fixed = !W.LINES.has(w.type) || !!v.window().fixed;
+      z.syncUI();
+    }
+    sync();
+    v.el.classList.add('loading');
+    v.renew();
+  }
   function enlarge(w) {
-    let v, z = makeZoom(w, {group: null});
+    const mainV = B.views.get(w.id);
+    let flip = mainV?.flip ? copy(mainV.flip) : null;
+    const initTable = mainV ? !!mainV.asTable : W.defaultTable(w), hasTbl = W.TABULAR.has(w.type);
+    let v, z = makeZoom(w, {group: null, getFlip: () => flip, getActual: () => v?.actual || null});
     const curZ = B.zooms.get(w.id);
     if (z && curZ && curZ.zoomed) z.history.push(curZ.range);
-    const board = B.draft || B.cur, fullTitle = W.title(w), sp = W.timeText(w, curPage());
-    const d = dialog('big', `<div class="head b-big-head"><div class="b-big-title"><h2 title="${esc(fullTitle)}">${esc(fullTitle)}</h2>${sp ? `<span class="muted b-span">${esc(sp)}</span>` : ''}</div><div class="seg"><span role="status"></span><details class="b-dl-menu"><summary aria-label="下載">${ICONS.download}<span>下載</span></summary><div><button type="button" data-k="xlsx">Excel</button><button type="button" data-k="csv">CSV</button><button type="button" data-k="png">圖片</button></div></details><button type="button" class="w-ico b-close" data-close aria-label="關閉" title="關閉">${ICONS.close}</button></div></div><div class="w-body"></div>`, () => { B.openViews.delete(v); v.close(); z?.close(); clearInterval(t); }, {backdropClose: true});
-    v = new W.View(d.querySelector('.w-body'), w, lookOf(board), true, z, curPage);
+    const board = B.draft || B.cur, fullTitle = W.title(w), p0 = curPage(), fi0 = W.flipInfo(w, p0, flip);
+    const sp0 = W.timeText(w, p0, flip, null, mainV?.actual || null), tLab0 = initTable ? '看圖' : '看表格';
+    const d = dialog('big', `<div class="head b-big-head"><div class="b-big-title"><h2 title="${esc(fullTitle)}">${esc(fullTitle)}</h2><span class="muted b-span"${sp0 ? '' : ' hidden'}>${esc(sp0)}</span><button type="button" class="w-back text" data-big="back"${fi0.flipped ? '' : ' hidden'}>${esc(fi0.backText)}</button></div><div class="seg"><span role="status"></span>${fi0.show ? `<button type="button" class="w-ico" data-big="prev" aria-label="${esc(fi0.why || '往前一期')}" title="${esc(fi0.why || '往前一期')}"${fi0.canPrev ? '' : ' disabled'}>‹</button><button type="button" class="w-ico" data-big="next" aria-label="${esc(fi0.why || '往後一期')}" title="${esc(fi0.why || '往後一期')}"${fi0.canNext ? '' : ' disabled'}>›</button>` : ''}${hasTbl ? `<button type="button" class="w-ico" data-big="tbl" aria-label="${tLab0}" title="${tLab0}" aria-pressed="${initTable}">${initTable ? ICONS.chart : ICONS.table}</button>` : ''}<details class="b-dl-menu"><summary aria-label="下載">${ICONS.download}<span>下載</span></summary><div><button type="button" data-k="xlsx">Excel</button><button type="button" data-k="csv">CSV</button><button type="button" data-k="png">圖片</button></div></details><button type="button" class="w-ico b-close" data-close aria-label="關閉" title="關閉">${ICONS.close}</button></div></div><div class="w-body"></div>`, () => { B.openViews.delete(v); v.close(); z?.close(); clearInterval(t); }, {backdropClose: true});
+    const syncBig = () => {
+      const pg = curPage(), fi = W.flipInfo(w, pg, flip), sp = W.timeText(w, pg, flip, null, v?.actual || null);
+      const spEl = d.querySelector('.b-span'), bk = d.querySelector('[data-big=back]');
+      if (spEl) { spEl.textContent = sp; spEl.hidden = !sp; }
+      if (bk) { bk.textContent = fi.backText; bk.hidden = !fi.flipped; }
+      const pv = d.querySelector('[data-big=prev]'), nx = d.querySelector('[data-big=next]'), tb = d.querySelector('[data-big=tbl]');
+      if (pv) { pv.disabled = !fi.canPrev; pv.title = fi.why || '往前一期'; }
+      if (nx) { nx.disabled = !fi.canNext; nx.title = fi.why || '往後一期'; }
+      if (tb && v) { const tl = v.asTable ? '看圖' : '看表格'; tb.innerHTML = v.asTable ? ICONS.chart : ICONS.table; tb.title = tl; tb.setAttribute('aria-label', tl); tb.setAttribute('aria-pressed', String(!!v.asTable)); }
+    };
+    v = new W.View(d.querySelector('.w-body'), w, lookOf(board), true, z, curPage, flip, initTable);
+    if (mainV?.actual) v.actual = [...mainV.actual];
+    v.after = syncBig;
     if (z) z.on((_, reason) => { if (reason !== 'limit') v.load(!W.LINES.has(w.type)); });
     B.openViews.add(v); v.load();
     const t = setInterval(() => refresh(v, w), 5000), tell = (x, c = 'muted') => { const s = d.querySelector('[role=status]'); s.textContent = x; s.className = c; };
-    d.querySelectorAll('[data-k]').forEach((b) => b.onclick = () => { const m = b.closest('details'); if (m) m.open = false; saveAs(b.dataset.k, w, v.model, lookOf(board), tell, z && z.zoomed ? z.range : null, curPage()); });
+    d.querySelectorAll('[data-big]').forEach((b) => b.onclick = () => {
+      const a = b.dataset.big;
+      if (a === 'tbl') { v.toggleTable(); syncBig(); return; }
+      flip = a === 'back' ? null : W.stepFlip(w, flip, a === 'prev' ? -1 : 1);
+      applyWidgetFlip(v, z, w, flip, syncBig);
+    });
+    d.querySelectorAll('[data-k]').forEach((b) => b.onclick = () => { const m = b.closest('details'); if (m) m.open = false; const k = b.dataset.k, ld = k === 'png' ? null : v.loaded; saveAs(k, w, v.model, lookOf(board), tell, ld ? ld.range : (z && z.zoomed ? z.range : null), ld ? ld.page : curPage(), ld ? ld.flip : flip, ld ? ld.actual : v.actual, v.asTable); });
   }
 
   // ---------------------------------------------------------------- 設定欄位
@@ -199,35 +314,100 @@ PAGES.boards = (() => {
   function checkList(list, picked, max, onpick, single) {
     const box = el('<div class="f-pick"><input type="search" placeholder="搜尋名稱、點名、樓層、分類" aria-label="搜尋"><div class="checks"></div></div>'), s = box.querySelector('input'), c = box.querySelector('.checks');
     const draw = () => {
-      const f = s.value.trim().toLowerCase(), n = picked().length;
+      const y = c.scrollTop, f = s.value.trim().toLowerCase(), n = picked().length;
       const found = list().filter((x) => !f || (x[1] + x[2] + x[0]).toLowerCase().includes(f)), more = found.length - 400;
-      c.innerHTML = found.slice(0, 400).map(([id, name, sub]) => { const on = picked().includes(id); return `<label><input type="checkbox" value="${esc(id)}" ${on ? 'checked' : !single && n >= max ? 'disabled' : ''}><span>${esc(name)}${sub ? ` <span class="muted">${esc(sub)}</span>` : ''}</span></label>`; }).join('') + (more > 0 ? `<p class="muted">還有 ${more} 個沒有列出，請用搜尋縮小範圍</p>` : '') || '<p class="empty">找不到符合的</p>';
-      c.querySelectorAll('input').forEach((i) => i.onchange = () => { onpick(i.value, i.checked); const y = c.scrollTop; draw(); c.scrollTop = y; });
+      c.innerHTML = found.slice(0, 400).map(([id, name, sub]) => { const on = picked().includes(id), off = !on && !single && max > 0 && n >= max; return `<label class="${off ? 'off' : ''}"><input type="checkbox" value="${esc(id)}" ${on ? 'checked' : off ? 'disabled' : ''}><span>${esc(name)}${sub ? ` <span class="muted">${esc(sub)}</span>` : ''}</span></label>`; }).join('') + (more > 0 ? `<p class="muted">還有 ${more} 個沒有列出，請用搜尋縮小範圍</p>` : '') || '<p class="empty">找不到符合的</p>';
+      c.querySelectorAll('input').forEach((i) => i.onchange = () => { onpick(i.value, i.checked); draw(); });
+      c.scrollTop = y;
     };
     s.oninput = draw; draw(); box.redraw = draw;
     return box;
   }
-  // 選點位：每個點位可以取名、換顏色、選呈現和取值方式；不合理的選項不列出來
+  const canPick = (fd) => (q, sum) => { const v = SITE.quantities[q]; return !!v && (!v.counter || fd.counter || fd.limits) && !(sum && fd.limits && v.counter); };
+  const treeTipOf = (type, one) => type === 'picture' ? ['拖到底圖上放好位置，或按「加入」', '按「加入」放到底圖上']
+    : type === 'scatter' ? ['拖到預覽或點位欄，或按「選用」', '按「選用」換成這個點位']
+      : type === 'number' || type === 'table' ? ['拖到預覽或點位欄，或按「加入」', '按「加入」選進來']
+        : one ? ['拖到圖上，或按「選用」', '按「選用」換成這個點位'] : ['拖到圖上，或按「加入」', '按「加入」放進圖裡'];
+  // 選點位：每個點位可以取名、換顏色、選呈現和取值方式；不合理的選項不列出來。和綜合圖共用同一棵 Pick 樹
   function pointsField(fd, d, changed) {
-    const box = el(`<fieldset class="f-points"><legend>${esc(fd.n)}</legend><div class="pts"></div><details><summary>${fd.one ? '選點位' : '加入或移除點位'}</summary><div class="tools"><label>怎麼找<select data-by>${Object.entries(FIND).map(([k, n]) => `<option value="${k}">${n}</option>`).join('')}</select></label><label data-of="q">量測項目<select data-q></select></label><label data-of="at" hidden>空間或設備<select data-at></select></label></div></details></fieldset>`);
+    const box = el(`<fieldset class="f-points"><legend>${esc(fd.n)}${fd.one ? '' : ' <span class="muted" data-n></span>'}</legend><p class="m-said" data-said role="status"></p><div class="pts"></div><details><summary>${fd.one ? '選點位' : '加入或移除點位'}</summary><div class="seg m-how" role="group" aria-label="怎麼選" hidden><button type="button" data-how="list" aria-pressed="true">從清單選</button><button type="button" data-how="tree" aria-pressed="false">從樹選</button></div><div data-pane="tree" hidden></div><div class="m-by" data-pane="list"><div class="tools"><label>怎麼找<select data-by>${Object.entries(FIND).map(([k, n]) => `<option value="${k}">${n}</option>`).join('')}</select></label><label data-of="q">量測項目<select data-q></select></label><label data-of="at" hidden>空間或設備<select data-at></select></label></div><p class="warn-t" data-lim role="status" hidden></p></div></details></fieldset>`);
+    const at = (x) => box.querySelector(x);
     let list = fd.one ? (d.opts[fd.k] ? [{key: d.opts[fd.k]}] : []) : (d.opts[fd.k] ||= []);
-    const max = fd.one ? 1 : fd.max || 8, sel = box.querySelector('[data-q]'), by = box.querySelector('[data-by]'), place = box.querySelector('[data-at]'), groups = {};
-    const used = new Set(SITE.circuits.flatMap((c) => c.quantities));
-    const can = (q, sum) => { const v = SITE.quantities[q]; return (!v.counter || fd.counter || fd.limits) && !(sum && fd.limits && v.counter); };
-    Object.entries(SITE.quantities).filter(([k]) => used.has(k) && can(k)).forEach(([k, v]) => (groups[v.group] ||= []).push([k, v]));
+    let tree = null, wide = false, way = 'list', quiet;
+    const max = fd.one ? 1 : fd.max || 8, sel = at('[data-q]'), by = at('select[data-by]'), place = at('[data-at]'), groups = {};
+    const used = new Set(SITE.circuits.flatMap((c) => c.quantities)), can = canPick(fd);
+    const say = (t) => { const s = at('[data-said]'); if (!s) return; s.textContent = t; clearTimeout(quiet); quiet = setTimeout(() => { s.textContent = ''; }, 9000); };
+    Object.entries(SITE.quantities).filter(([k]) => used.has(k) && can(k, false)).forEach(([k, v]) => (groups[v.group] ||= []).push([k, v]));
     sel.innerHTML = Object.entries(groups).map(([g, l]) => `<optgroup label="${esc(g)}">${l.map(([k, v]) => `<option value="${k}">${esc(v.name)}${v.unit ? `（${esc(v.unit)}）` : ''}</option>`).join('')}</optgroup>`).join('');
     sel.value = list[0] ? qOf(list[0].key) : 'power_kw'; if (!sel.value) sel.selectedIndex = 0;
-    const put = () => { if (fd.one) d.opts[fd.k] = list[0] ? list[0].key : ''; draw(); changed(); };
+    const put = () => { if (fd.one) d.opts[fd.k] = list[0] ? list[0].key : ''; draw(); picks.redraw(); tree?.redraw(); box.onSync?.(); changed(); };
     const options = () => by.value === 'q' ? srcList(sel.value).filter(([id]) => can(sel.value, W.group(id))).map(([id, n, s]) => [`${id}:${sel.value}`, n, s]) : place.value ? pointsAt(by.value, place.value, can) : [];
-    const picks = checkList(options, () => list.map((p) => p.key), 0, (key, on) => {
+    const picks = checkList(options, () => list.map((p) => p.key), max, (key, on) => {
       if (fd.one) list = on ? [{key}] : []; else if (on) { if (list.length < max) list.push({key}); } else list.splice(list.findIndex((p) => p.key === key), 1);
       put();
-    }, true);
-    box.querySelector('details').append(picks); sel.onchange = place.onchange = picks.redraw;
-    by.onchange = () => { const q = by.value === 'q'; box.querySelector('[data-of=q]').hidden = !q; box.querySelector('[data-of=at]').hidden = q; if (!q) place.innerHTML = spotOptions(by.value) || '<option value="">還沒有填設備</option>'; picks.redraw(); };
-    if (!list.length) box.querySelector('details').open = true;
+    }, !!fd.one);
+    at('[data-pane=list]').append(picks); sel.onchange = place.onchange = picks.redraw;
+    by.onchange = () => { const q = by.value === 'q'; at('[data-of=q]').hidden = !q; at('[data-of=at]').hidden = q; if (!q) place.innerHTML = spotOptions(by.value) || '<option value="">還沒有填設備</option>'; picks.redraw(); };
+    if (!list.length) at('details').open = true;
+    const labelKey = (key) => `「${W.srcName(W.srcOf(key))}」的${Pick.nameOf(key)}`;
+    const moreHint = (key, meter) => { const c = circuitOf(W.srcOf(key)); return meter && c && c.quantities.filter((q) => can(q, false)).length > 1 ? '。要這個電表的其他點位，請展開後再加' : ''; };
+    function picPos(zone, ev) {
+      if (d.type !== 'picture' || !d.opts.image || !ev || !zone) return null;
+      const prev = box.closest('dialog')?.querySelector('.b-prev');
+      if (zone !== prev) return null;
+      const pic = prev.querySelector('.b-pic > div');
+      if (!pic) return null;
+      const r = pic.getBoundingClientRect();
+      if (!r.width || !r.height) return null;
+      const clamp = (x) => Math.round(Math.min(100, Math.max(0, x)) * 10) / 10;
+      return {x: clamp((ev.clientX - r.left) / r.width * 100), y: clamp((ev.clientY - r.top) / r.height * 100)};
+    }
+    function addKey(key, meter, zone, ev) {
+      const n = labelKey(key), tail = moreHint(key, meter);
+      if (fd.one) {
+        if (list[0]?.key === key) { say(`${n}已經在使用中`); return false; }
+        list = [{key}];
+        put();
+        const pre = d.type === 'scatter' ? (fd.k === 'x' ? '橫軸' : '縱軸') : '';
+        say(`${pre}改成${n}${tail}`);
+        return true;
+      }
+      if (list.some((p) => p.key === key)) { say(`${n}已經在這裡`); return false; }
+      if (list.length >= max) { say(`已選滿 ${max} 個，移除一個才能再加`); return false; }
+      const pos = picPos(zone, ev);
+      list.push(pos ? {key, x: pos.x, y: pos.y} : {key});
+      put();
+      say(`已加入${n}${tail}`);
+      return true;
+    }
+    function placeTree() {
+      const byTree = !wide && way === 'tree';
+      at('.m-how').hidden = wide; at('[data-pane=list]').hidden = byTree; at('[data-pane=tree]').hidden = !byTree;
+      box.querySelectorAll('[data-how]').forEach((b) => b.setAttribute('aria-pressed', b.dataset.how === way));
+      if (!box.col && !byTree) { tree?.remove(); return; }
+      if (wide && !box.col) { tree?.remove(); return; }
+      tree ||= Pick.make({
+        max, one: !!fd.one, can, fallback: '從清單選', tip: treeTipOf(d.type, !!fd.one),
+        has: (k) => list.some((p) => p.key === k),
+        full: () => !fd.one && list.length >= max,
+        add: addKey,
+        zones: () => [box.closest('dialog')?.querySelector('.b-prev'), d.type === 'picture' || wide ? box : at('.pts')].filter(Boolean),
+      });
+      (wide ? box.col : at('[data-pane=tree]')).append(tree);
+      tree.load();
+    }
+    at('.m-how').onclick = (e) => { const b = e.target.closest('[data-how]'); if (b) { way = b.dataset.how; placeTree(); } };
+    box.can = can; box.fdKey = fd.k; box.sideTitle = fd.one ? '從樹選點位' : '從樹加入';
+    box.addKey = addKey;
+    box.dock = (col, on) => { box.col = col; wide = on; tree?.stop(); placeTree(); };
+    box.stop = () => { clearTimeout(quiet); tree?.stop(); };
     function draw() {
-      const host = box.querySelector('.pts');
+      if (!fd.one) {
+        const cnt = at('[data-n]'), lim = at('[data-lim]'), full = list.length >= max;
+        if (cnt) cnt.textContent = `已選 ${list.length} / ${max}`;
+        if (lim) { lim.hidden = !full; lim.textContent = full ? `已選滿 ${max} 個，移除一個才能再加` : ''; }
+      }
+      const host = at('.pts');
       host.innerHTML = list.map((p, i) => {
         const q = W.Q(p.key), add = W.stackable(p.key), name = W.srcName(W.srcOf(p.key));
         if (fd.one) return `<div class="pt"><b>${esc(W.pointName({key: p.key}))} <span class="muted">${esc(pointTag(p.key))}</span></b></div>`;
@@ -243,7 +423,7 @@ PAGES.boards = (() => {
       if (fd.styles && list.some((p) => p.style === 'curve')) host.append(el(CURVE_NOTE));
       host.querySelectorAll('.pt[data-i]').forEach((r) => {
         const p = list[+r.dataset.i];
-        r.querySelector('[data-rm]').onclick = () => { list.splice(+r.dataset.i, 1); picks.redraw(); put(); };
+        r.querySelector('[data-rm]').onclick = () => { list.splice(+r.dataset.i, 1); put(); };
         const auto = r.querySelector('[data-auto]'); if (auto) auto.onclick = () => { delete p.color; put(); };
         r.querySelectorAll('[data-o]').forEach((x) => x.onchange = () => {
           const k = x.dataset.o, v = x.type === 'number' ? (x.value === '' ? null : +x.value) : x.value.trim();
@@ -255,15 +435,56 @@ PAGES.boards = (() => {
     draw();
     return box;
   }
+  // 散佈圖寬螢幕共用左欄一棵樹，上方切換「放到：橫軸／縱軸」，窄螢幕各自在欄位裡切換
+  function scatterDock(pts, d, g) {
+    const byKey = Object.fromEntries(pts.map((p) => [p.fdKey, p]));
+    let axis = !d.opts.x && d.opts.y ? 'x' : d.opts.x && !d.opts.y ? 'y' : 'x';
+    const head = el('<div class="pk-axis"><span class="muted">放到</span><div class="seg" role="group" aria-label="放到哪一軸"><button type="button" data-axis="x">橫軸</button><button type="button" data-axis="y">縱軸</button></div></div>');
+    const syncAxis = () => { head.querySelectorAll('[data-axis]').forEach((b) => b.setAttribute('aria-pressed', b.dataset.axis === axis)); tree.redraw(); };
+    head.onclick = (e) => { const b = e.target.closest('[data-axis]'); if (b) { axis = b.dataset.axis; syncAxis(); } };
+    const tree = Pick.make({
+      max: 1, one: true, can: byKey.x.can, fallback: '從清單選', head,
+      tip: ['拖到橫軸、縱軸欄或預覽，或按「選用」', '先選橫軸或縱軸，再按「選用」'],
+      has: (k) => d.opts[axis] === k,
+      full: () => false,
+      zones: () => [g.querySelector('.b-prev'), byKey.x, byKey.y].filter(Boolean),
+      add: (key, meter, zone) => {
+        const target = zone === byKey.x ? 'x' : zone === byKey.y ? 'y' : axis;
+        byKey[target].addKey(key, meter, null, null);
+      },
+    });
+    pts.forEach((p) => {
+      p.onSync = () => {
+        if (d.opts[p.fdKey]) { const other = p.fdKey === 'x' ? 'y' : 'x'; if (!d.opts[other]) axis = other; }
+        syncAxis();
+      };
+    });
+    return {
+      sideTitle: '從樹選點位',
+      dock(col, on) {
+        pts.forEach((p) => p.dock(null, on));
+        tree.stop();
+        if (on) { col.append(tree); syncAxis(); tree.load(); }
+        else tree.remove();
+      },
+      stop() { tree.stop(); pts.forEach((p) => p.stop()); },
+    };
+  }
   const CURVE_NOTE = '<p class="muted">平滑曲線只是兩點之間的畫法，數值沒有改。</p>';
+  function pruneRecheck(d) {
+    if (!d.recheck) return;
+    const list = d.opts.points || [], side = W.mixSides(list);
+    ['L', 'R'].forEach((k) => { const s = d.recheck[k]; if (s) [...s].forEach((kind) => { if (!list.some((p, i) => side[i] === k && W.kindOf(p.key) === kind)) s.delete(kind); }); });
+  }
   // 綜合圖選儀表：先選類型再勾，換類型時已勾的還在。每個儀表各自選畫法、取值、左右和顏色
   function metersField(fd, d, changed, again) {
     const list = d.opts[fd.k] ||= [], max = fd.max, SQ = SITE.quantities, used = new Set(SITE.circuits.flatMap((c) => c.quantities)), have = Object.entries(SQ).filter(([k]) => used.has(k));
     const box = el(`<fieldset class="f-meters"><legend>${esc(fd.n)}</legend><button type="button" class="m-open" aria-expanded="false"><span>加入儀表</span><span class="muted" data-n></span></button>
-      <div class="m-panel" hidden><div class="m-two"><label>類型<select data-ty><option value="">全部類型</option>${[...new Set(have.map(([, v]) => v.group))].map((g) => `<option>${esc(g)}</option>`).join('')}</select></label><label>量測項目<select data-q></select></label></div><label>搜尋<input type="search" placeholder="名稱、點名、樓層、分類"></label><p data-lim role="status"></p><div class="m-list"></div><button type="button" class="main" data-done>完成</button></div><div class="m-rows"></div></fieldset>`);
+      <p class="m-said" data-said role="status"></p><div class="m-panel" hidden><div class="seg m-how" role="group" aria-label="怎麼選"><button type="button" data-how="type" aria-pressed="true">依類型</button><button type="button" data-how="tree" aria-pressed="false">從樹選</button></div><div data-by="tree" hidden></div><div class="m-by" data-by="type"><div class="m-two"><label>類型<select data-ty><option value="">全部類型</option>${[...new Set(have.map(([, v]) => v.group))].map((g) => `<option>${esc(g)}</option>`).join('')}</select></label><label>量測項目<select data-q></select></label></div><label>搜尋<input type="search" placeholder="名稱、點名、樓層、分類"></label><p data-lim role="status"></p><div class="m-list"></div></div><button type="button" class="main" data-done>完成</button></div><div class="m-rows"></div><p class="muted">圖例名稱和單位只影響這張圖，存的資料不變。要整個系統一起改名字，請到「用電階層」按「改名字」。</p></fieldset>`);
     const at = (x) => box.querySelector(x), panel = at('.m-panel'), open = at('.m-open'), ty = at('[data-ty]'), qs = at('[data-q]'), find = at('input[type=search]'), rowsAt = at('.m-rows');
     const slots = W.mixSlots(list); list.forEach((p, i) => { p.slot = slots[i]; });
-    const sideOf = () => Plot.sides(list.map((p) => ({unit: histOf(qOf(p.key)).unit, side: p.side})));
+    const sideOf = () => W.mixSides(list), nameOf = (p) => ownName(p.key) || W.srcName(W.srcOf(p.key)), say = (t) => { at('[data-said]').textContent = t; clearTimeout(quiet); quiet = setTimeout(() => { at('[data-said]').textContent = ''; }, 9000); };
+    let tree = null, wide = false, way = 'type', quiet;
     const memo = new Map(), of = (q) => { if (!memo.has(q)) memo.set(q, srcList(q).map(([id, name, sub]) => [`${id}:${q}`, name, sub, SQ[q]])); return memo.get(q); };
     const quantities = () => { qs.innerHTML = '<option value="">全部</option>' + have.filter(([, v]) => !ty.value || v.group === ty.value).map(([k, v]) => `<option value="${k}">${esc(v.name)}${v.unit ? `（${esc(v.unit)}）` : ''}</option>`).join(''); };
     function toggle(key, on) {
@@ -271,6 +492,7 @@ PAGES.boards = (() => {
       if (list.length >= max || list.some((p) => p.key === key)) return;
       const side = sideOf(); list.forEach((p, i) => { p.side = side[i]; });
       list.push({key, style: W.mixStyle(key), side: Plot.nextSide(histOf(qOf(key)).unit, list.map((p) => ({unit: histOf(qOf(p.key)).unit, side: p.side}))), slot: W.mixSlot(key, list.map((p) => p.slot))});
+      W.mixFollow(list, [list.length - 1]);
     }
     function drawList() {
       const full = list.length >= max, f = find.value.trim().toLowerCase(), l = have.filter(([k, v]) => (!ty.value || v.group === ty.value) && (!qs.value || k === qs.value)).flatMap(([k]) => of(k)).filter((x) => !f || (x[1] + x[2] + x[0] + x[3].name + x[3].unit).toLowerCase().includes(f));
@@ -282,28 +504,61 @@ PAGES.boards = (() => {
       m.scrollTop = y; if (hot) [...m.querySelectorAll('input')].find((i) => i.value === hot)?.focus({preventScroll: true});
     }
     function drawRows() {
-      const side = sideOf(), eight = d.look().eight(d);
+      const side = sideOf(), units = W.mixUnits(list), eight = d.look().eight(d);
       rowsAt.innerHTML = list.map((p, i) => {
-        const q = W.Q(p.key), H = histOf(qOf(p.key)), n = W.soleName(p), st = STYLES[p.style] && p.style !== 'stack' ? p.style : W.mixStyle(p.key), col = HEX.test(p.color) ? p.color : eight[p.slot], id = (x) => `m${i}-${x}`;
+        const q = W.Q(p.key), H = histOf(qOf(p.key)), n = nameOf(p), can = q.units || [], st = STYLES[p.style] && p.style !== 'stack' ? p.style : W.mixStyle(p.key), col = HEX.test(p.color) ? p.color : eight[p.slot], id = (x) => `m${i}-${x}`;
         const aggs = Object.entries(AGGS).filter(([k]) => k !== 'demand' || qOf(p.key) === 'power_kw');
-        return `<div class="m-row" data-i="${i}"><div class="m-h"><i class="m-k ${st}" style="--c:${col}"></i><b>${esc(n)} <span class="muted">${esc([H.unit, H.name].filter(Boolean).join('・'))}</span></b><input type="color" id="${id('c')}" data-o="color" value="${col}" aria-label="${esc(n)} 的顏色">${p.color ? `<button type="button" class="text" data-auto>改回自動</button>` : ''}<button type="button" data-rm aria-label="移除 ${esc(n)}">移除</button></div>
+        return `<div class="m-row" data-i="${i}"><div class="m-h"><i class="m-k ${st}" style="--c:${col}"></i><b>${esc(n)} <span class="muted">${esc([units[i].name, ownName(p.key) ? '' : H.name, pointTag(p.key)].filter(Boolean).join('・'))}</span></b><input type="color" id="${id('c')}" data-o="color" value="${col}" aria-label="${esc(n)} 的顏色">${p.color ? `<button type="button" class="text" data-auto>改回自動</button>` : ''}<button type="button" data-rm aria-label="移除 ${esc(n)}">移除</button></div>
+          <div class="m-n"><label>圖例名稱<input id="${id('n')}" data-name maxlength="40" value="${esc(p.name || '')}" placeholder="${esc(n)}"></label>${can.length ? `<label>單位<select id="${id('u')}" data-unit>${can.map(([k, t], j) => `<option value="${j ? k : ''}" ${units[i].id === (j ? k : '') ? 'selected' : ''}>${esc(t)}${j ? '' : '（預設）'}</option>`).join('')}</select></label>` : ''}</div>
           <div class="m-c"><select id="${id('s')}" data-o="style" aria-label="${esc(n)} 的呈現方式">${Object.entries(STYLES).filter(([k]) => k !== 'stack').map(([k, t]) => `<option value="${k}" ${k === st ? 'selected' : ''}>${k === 'bar' ? '柱狀' : t}</option>`).join('')}</select>${q.counter ? `<select disabled aria-label="${esc(n)} 的取值"><option>期末減期初</option></select>` : `<select id="${id('a')}" data-o="agg" aria-label="${esc(n)} 的取值">${aggs.map(([k, t]) => `<option value="${k}" ${k === (p.agg || 'avg') ? 'selected' : ''}>取${t}</option>`).join('')}</select>`}
           <div class="m-side" role="group" aria-label="${esc(n)} 用哪一邊的 Y 軸">${[['L', '主軸（左）'], ['R', '副軸（右）']].map(([k, t]) => `<button type="button" id="${id(k)}" data-side="${k}" aria-pressed="${side[i] === k}">${t}</button>`).join('')}</div></div>${p.color && Theme.lowContrast(p.color) ? '<p class="warn-t c-warn">⚠ 這個顏色在目前外觀下和底色太接近，圖表上可能看不清楚</p>' : ''}</div>`;
       }).join('') + (list.some((p) => p.style === 'curve') ? CURVE_NOTE : '');
     }
-    const put = (id) => { drawRows(); drawList(); changed(); again(); if (id) box.querySelector('#' + id)?.focus(); };
-    const show = (on) => { panel.hidden = !on; open.setAttribute('aria-expanded', on); if (on) { drawList(); ty.focus(); } else open.focus(); };
+    const put = (id) => { if (d.recheck) pruneRecheck(d); drawRows(); drawList(); tree?.redraw(); changed(); again(); if (id) box.querySelector('#' + id)?.focus(); };
+    const show = (on) => { panel.hidden = !on; open.setAttribute('aria-expanded', on); if (on) { drawList(); (wide ? ty : at('.m-how [aria-pressed=true]')).focus(); } else open.focus(); };
+    // 從樹加入：寬螢幕固定在視窗左邊，窄的放在這個面板裡
+    function addKey(key, meter) {
+      const n = `「${W.srcName(W.srcOf(key))}」的${Pick.nameOf(key)}`, c = circuitOf(W.srcOf(key));
+      if (list.some((p) => p.key === key)) return say(`${n}已經在圖裡`);
+      if (list.length >= max) return say(`已選滿 ${max} 個，移除一個才能再加`);
+      toggle(key, true); put();
+      say(`已加入${n}，用${sideOf().at(-1) === 'L' ? '主軸（左）' : '副軸（右）'}${meter && c?.quantities.length > 1 ? '。要這個電表的其他點位，請展開後再加' : ''}`);
+    }
+    function place() {
+      const by = !wide && way === 'tree';
+      at('.m-how').hidden = wide; at('[data-by=type]').hidden = by; at('[data-by=tree]').hidden = !by;
+      box.querySelectorAll('[data-how]').forEach((b) => b.setAttribute('aria-pressed', b.dataset.how === way));
+      if (!wide && !by) return;
+      tree ||= Pick.make({max, has: (k) => list.some((p) => p.key === k), full: () => list.length >= max, add: addKey, zones: () => [box.closest('dialog').querySelector('.b-prev'), wide ? box : rowsAt]});
+      (wide ? box.col : at('[data-by=tree]')).append(tree); tree.load();
+    }
+    at('.m-how').onclick = (e) => { const b = e.target.closest('[data-how]'); if (b) { way = b.dataset.how; place(); } };
+    box.dock = (col, on) => { box.col = col; wide = on; tree?.stop(); place(); };
+    box.stop = () => { clearTimeout(quiet); tree?.stop(); };
     open.onclick = () => show(panel.hidden); at('[data-done]').onclick = () => show(false);
     panel.onkeydown = (e) => { if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); show(false); } };
     ty.onchange = () => { quantities(); drawList(); }; qs.onchange = find.oninput = drawList;
     at('.m-list').onchange = (e) => { toggle(e.target.value, e.target.checked); put(); };
     rowsAt.onclick = (e) => {
       const b = e.target.closest('button'), p = b && list[+b.closest('.m-row').dataset.i]; if (!p) return;
-      if (b.dataset.side) { const side = sideOf(); list.forEach((x, i) => { x.side = side[i]; }); p.side = b.dataset.side; put(b.id); }
+      if (b.dataset.side) { const side = sideOf(); list.forEach((x, i) => { x.side = side[i]; }); p.side = b.dataset.side; W.mixFollow(list, [list.indexOf(p)]); put(b.id); }
       else if ('rm' in b.dataset) { list.splice(list.indexOf(p), 1); put(); open.focus(); }
       else if ('auto' in b.dataset) { delete p.color; put(b.closest('.m-row').querySelector('[data-o=color]').id); }
     };
-    rowsAt.onchange = (e) => { const k = e.target.dataset.o; if (!k) return; const p = list[+e.target.closest('.m-row').dataset.i]; if (k === 'agg' && e.target.value === 'avg') delete p.agg; else p[k] = e.target.value; put(e.target.id); };
+    // 名稱邊打邊看；整列不重畫，游標才不會跑掉
+    rowsAt.oninput = (e) => { if (!('name' in e.target.dataset)) return; const p = list[+e.target.closest('.m-row').dataset.i], v = e.target.value.trim(); if (v) p.name = v; else delete p.name; changed(); };
+    rowsAt.onchange = (e) => {
+      if ('unit' in e.target.dataset) {
+        const side = sideOf(); list.forEach((x, i) => { x.side = side[i]; });
+        const i = +e.target.closest('.m-row').dataset.i, r = W.mixSetUnit(list, i, e.target.value, d.opts.ax), ax = Plot.NAMES[r.side];
+        const tail = r.range === 'moved' ? `，${ax}的範圍也換算了` : r.range === 'auto' ? `，${ax}的範圍換算後太小，改回自動` : '';
+        say(`${r.others ? `${ax}同一種量的 ${r.others + 1} 個儀表都改成 ${r.unit}` : `「${nameOf(list[i])}」改成 ${r.unit}`}${tail}。`);
+        if (r.range === 'check') d.recheck?.[r.side].add(W.kindOf(list[i].key));
+        if (r.range === 'auto') d.recheck?.[r.side].clear();
+        put(e.target.id); box.closest('form')?.querySelector('.f-axes')?.sync(); return;
+      }
+      const k = e.target.dataset.o; if (!k) return; const p = list[+e.target.closest('.m-row').dataset.i]; if (k === 'agg' && e.target.value === 'avg') delete p.agg; else p[k] = e.target.value; put(e.target.id);
+    };
     box.redraw = drawRows;
     quantities(); drawRows(); drawList(); if (!list.length) { panel.hidden = false; open.setAttribute('aria-expanded', true); drawList(); }
     return box;
@@ -317,21 +572,24 @@ PAGES.boards = (() => {
       const k = e.target.dataset.k, a = ax[e.target.closest('[data-ax]')?.dataset.ax]; if (!a || !k) return;
       const v = k === 'name' ? e.target.value.trim() : Plot.val(e.target.value);
       if (v === '' || v == null) delete a[k]; else a[k] = v;
+      if (k !== 'name') d.recheck?.[e.target.closest('[data-ax]').dataset.ax].clear();
       errs(); box.closest('dialog').querySelector('[data-stop]').textContent = ''; changed();
     };
     // 預覽畫好以後：標題的提示字、哪一邊沒有人用、提醒和一鍵調整
     box.model = (m) => {
-      const list = d.opts.points || [], side = Plot.sides(list.map((p) => ({unit: histOf(qOf(p.key)).unit, side: p.side})));
-      box.querySelectorAll('[data-ax]').forEach((x) => { const k = x.dataset.ax, on = side.includes(k); x.querySelector('[data-use]').textContent = on ? '' : '目前沒有儀表使用'; x.querySelector('[data-k=name]').placeholder = on ? [...new Set(list.filter((_, i) => side[i] === k).map((p) => histOf(qOf(p.key)).unit).filter(Boolean))].join('／') : ''; });
-      const w = m?.meta?.warns || [], notes = box.querySelector('.m-notes');
+      pruneRecheck(d);
+      const list = d.opts.points || [], side = W.mixSides(list), units = W.mixUnits(list).map((u) => u.name);
+      box.querySelectorAll('[data-ax]').forEach((x) => { const k = x.dataset.ax, on = side.includes(k); x.querySelector('[data-use]').textContent = on ? '' : '目前沒有儀表使用'; x.querySelector('[data-k=name]').placeholder = on ? [...new Set(units.filter((u, i) => u && side[i] === k))].join('／') : ''; });
+      const w = [...['L', 'R'].filter((k) => d.recheck?.[k]?.size).map((k) => ({side: k, kind: 'unit', text: `${Plot.NAMES[k]}的單位換了，手動填的範圍沒有跟著換算，請確認`})), ...(m?.meta?.warns || [])], notes = box.querySelector('.m-notes');
       notes.innerHTML = w.map((x, i) => `<div class="m-note"><span>⚠ ${esc(x.text)}</span>${x.kind === 'flat' ? `<button type="button" data-w="${i}">把 ${esc(x.unit)} 換到另一邊</button>` : `<button type="button" data-w="${i}">回到自動範圍</button>`}</div>`).join('');
       notes.onclick = (e) => {
         const x = w[e.target.dataset?.w]; if (!x) return;
-        if (x.kind === 'flat') { const cur = Plot.sides(list.map((p) => ({unit: histOf(qOf(p.key)).unit, side: p.side}))); list.forEach((p, i) => { p.side = histOf(qOf(p.key)).unit === x.unit ? x.side === 'L' ? 'R' : 'L' : cur[i]; }); }
-        else { delete ax[x.side].lo; delete ax[x.side].hi; box.querySelectorAll(`[data-ax=${x.side}] input[type=number]`).forEach((i) => { i.value = ''; }); }
+        if (x.kind === 'flat') { const cur = W.mixSides(list), now = W.mixUnits(list), go = []; list.forEach((p, i) => { p.side = cur[i]; if (now[i].name === x.unit && cur[i] === x.side) go.push(i); }); go.forEach((i) => { list[i].side = x.side === 'L' ? 'R' : 'L'; }); W.mixFollow(list, go); pruneRecheck(d); }
+        else { delete ax[x.side].lo; delete ax[x.side].hi; d.recheck?.[x.side].clear(); box.querySelectorAll(`[data-ax=${x.side}] input[type=number]`).forEach((i) => { i.value = ''; }); }
         errs(); box.closest('form').querySelector('.f-meters')?.redraw(); changed();
       };
     };
+    box.sync = () => { box.querySelectorAll('[data-ax]').forEach((x) => x.querySelectorAll('input[type=number]').forEach((i) => { i.value = ax[x.dataset.ax][i.dataset.k] ?? ''; })); errs(); };
     errs(); box.model();
     return box;
   }
@@ -354,7 +612,7 @@ PAGES.boards = (() => {
       x.querySelector('select').onchange = (e) => { set(o[e.target.selectedIndex][0]); again(); };
       return x;
     }
-    if (fd.t === 'source') { const x = el(`<label>${esc(fd.n)}<select>${groupOptions(v || 'total')}</select></label>`); x.querySelector('select').onchange = (e) => set(e.target.value); return x; }
+    if (fd.t === 'source') { const x = el(`<label>${esc(fd.n)}<select>${groupOptions(v || 'total', !!fd.power)}</select></label>`); x.querySelector('select').onchange = (e) => set(e.target.value); return x; }
     if (fd.t === 'sources' || fd.t === 'circuits') {
       const x = el(`<fieldset><legend>${esc(fd.n)}</legend></fieldset>`), cur = () => d.opts[fd.k] || [];
       const other = fd.t === 'sources' && d.opts.quantity && d.opts.quantity !== 'energy_kwh' && SITE.quantities[d.opts.quantity] ? d.opts.quantity : '';        // 用水量這類：只列有那個點位的迴路
@@ -366,7 +624,7 @@ PAGES.boards = (() => {
       x.onchange = () => set([...x.querySelectorAll('input:checked')].map((i) => i.value));
       return x;
     }
-    if (fd.t === 'check') { const x = el(`<label class="check"><input type="checkbox" ${v ? 'checked' : ''}>${esc(fd.n)}</label>`); x.onchange = () => { set(x.querySelector('input').checked); again(); }; return x; }
+    if (fd.t === 'check') { const x = el(`<label class="check"><input type="checkbox" ${v ? 'checked' : ''}>${esc(fd.n)}</label>`), b = x.querySelector('input'); x.onchange = () => { set(b.checked); again(); }; if (!fd.note) return x; const w = el(`<div class="f-check"><p class="muted">${esc(fd.note)}</p></div>`); w.prepend(x); return w; }
     if (fd.t === 'area') { const x = el(`<label>${esc(fd.n)}<textarea rows="6" maxlength="${fd.max}"></textarea></label>`), a = x.querySelector('textarea'); a.value = v || ''; a.oninput = () => set(a.value); return x; }
     if (fd.t === 'place') return el(`<p class="muted">${esc(fd.n)}：在預覽圖上直接拖曳。</p>`);
     if (fd.t === 'image') {
@@ -398,26 +656,37 @@ PAGES.boards = (() => {
   }
   function settings(w, done) {
     const t = TYPES[w.type], d = copy(w), board = B.draft; d.opts = {...copy(t.opts), ...d.opts};
+    if (d.type === 'heat' && !('point' in d.opts)) { d.opts.point = W.heatPoint(d.opts); delete d.opts.key; }
     Object.defineProperty(d, 'look', {value: () => lookOf(board)});
-    let v, wait, offPal;
-    const g = dialog('set', `<div class="head"><h2>${esc(t.name)}</h2><button type="button" class="w-ico b-close" data-close aria-label="關閉" title="關閉">${ICONS.close}</button></div><div class="b-set"><form class="form"><label>標題<input name="title" maxlength="80" placeholder="${esc(t.name)}"></label><div class="form" data-f></div><div class="form" data-c>${paletteField(d.opts.palette, d.opts.colors, true)}</div></form>
-      <div class="b-prev"><span class="muted">預覽</span><div class="w-body"></div></div></div><div class="b-foot"><span class="bad-t" data-stop role="alert"></span><button type="button" data-close>取消</button><button type="button" class="main" data-ok>套用</button></div>`, () => { clearTimeout(wait); if (offPal) offPal(); B.openViews.delete(v); v.close(); });
+    Object.defineProperty(d, 'recheck', {value: {L: new Set(), R: new Set()}});                 // 換過單位、手動範圍還沒確認的：每一邊一組量
+    let v, wait, offPal, offTree;
+    const g = dialog('set', `<div class="head"><h2>${esc(t.name)}</h2><button type="button" class="w-ico b-close" data-close aria-label="關閉" title="關閉">${ICONS.close}</button></div><div class="b-set"><aside class="b-side" aria-label="從樹加入" hidden><h3>從樹加入</h3></aside><form class="form"><label>標題<input name="title" maxlength="80" placeholder="${esc(t.name)}"></label><div class="form" data-f></div><div class="form" data-c>${paletteField(d.opts.palette, d.opts.colors, true)}</div></form>
+      <div class="b-prev"><span class="muted">預覽</span><div class="w-body"></div></div></div><div class="b-foot"><span class="bad-t" data-stop role="alert"></span><button type="button" data-close>取消</button><button type="button" class="main" data-ok>套用</button></div>`, () => { clearTimeout(wait); if (offPal) offPal(); if (offTree) offTree(); B.openViews.delete(v); v.close(); });
     const body = g.querySelector('.w-body'), changed = () => { clearTimeout(wait); wait = setTimeout(() => { v.sig = ''; v.load(); }, 250); };
     v = new W.View(body, d, lookOf(board), false, null, curPage); B.openViews.add(v); v.load();
     const title = g.querySelector('[name=title]'); title.value = d.title; title.oninput = () => { d.title = title.value.trim().slice(0, 80); };
     g.querySelector('form').onsubmit = (e) => e.preventDefault();
     const host = g.querySelector('[data-f]'), shownFields = () => [...t.fields, ...(t.page ? [{k: 'own_time', t: 'check', n: '不跟著整頁時間，用自己的期間'}] : [])].filter((x) => !x.when || x.when({...t.opts, ...d.opts}));
+    const fieldId = (x) => `${x.k}\0${x.t}`;
     let sig = '';
-    const draw = () => { const l = shownFields(), s = l.map((x) => x.k + x.t).join() + (d.opts.range || '') + !!d.opts.own_time; if (s === sig) return; sig = s;
+    const draw = () => { const l = shownFields(), s = l.map(fieldId).join() + (d.opts.range || '') + !!d.opts.own_time; if (s === sig) return; sig = s;
       const had = document.activeElement, kept = new Map([...host.children].map((x) => [x.fd, x]));
-      host.replaceChildren(...l.map((x) => { const k = kept.get(x.k); if (k && ['meters', 'axes', 'select', 'check'].includes(x.t)) return k;        // 正在操作的欄位留著，焦點才不會跑掉
-         const n = field(x, d, changed, draw); n.fd = x.k; return n; }));
+      const scrolls = [...host.querySelectorAll('.checks,.pk-list,.m-list')].map((x) => [x, x.scrollTop]);
+      host.replaceChildren(...l.map((x) => { const id = fieldId(x), k = kept.get(id); if (k && ['points', 'meters', 'axes', 'select', 'check'].includes(x.t)) return k;        // 正在操作的欄位留著，焦點、樹和展開狀態才不會跑掉
+         const n = field(x, d, changed, draw); n.fd = id; return n; }));
+      scrolls.forEach(([x, y]) => { if (x.isConnected) x.scrollTop = y; });
       if (had && host.contains(had)) had.focus({preventScroll: true});
       if (v.model) tell(v.model);
     };
     const tell = (m) => [...host.children].forEach((x) => x.model?.(m));
     v.after = tell;
     draw();
+    const pts = [...host.querySelectorAll('.f-points')], pick = host.querySelector('.f-meters') || (pts.length === 1 ? pts[0] : pts.length > 1 ? scatterDock(pts, d, g) : null);
+    if (pick) {
+      const mq = matchMedia('(min-width:1100px)'), col = g.querySelector('.b-side'), dock = () => { g.classList.toggle('tree', mq.matches); col.hidden = !mq.matches; pick.dock(col, mq.matches); };
+      if (pick.sideTitle) { col.querySelector('h3').textContent = pick.sideTitle; col.setAttribute('aria-label', pick.sideTitle); }
+      mq.addEventListener('change', dock); dock(); offTree = () => { mq.removeEventListener('change', dock); pick.stop(); };
+    }
     const pg = curPage();
     if (t.page && pg) host.before(el(`<p class="muted">整頁時間是「${esc(pg.name)}」，這個小部件會跟著變。要用下面自己的期間，請勾「不跟著整頁時間」。</p>`));
     offPal = wirePalette(g.querySelector('[data-c]'), () => ({palette: d.opts.palette, colors: d.opts.colors}), (p, c) => { if (p) { d.opts.palette = p; d.opts.colors = c; } else { delete d.opts.palette; delete d.opts.colors; } host.querySelector('.f-meters')?.redraw(); changed(); }, board.palette, true, [d]);
@@ -438,10 +707,10 @@ PAGES.boards = (() => {
   }
 
   // ---------------------------------------------------------------- 版面與互動
-  const refresh = (v, w) => { const t = TYPES[w.type]; if (!t || document.hidden || v.zoom?.zoomed || v.at && v.pageNow?.()?.fixed) return; if (!v.at || nowS() - v.at >= t.every - 1) v.load(); };
+  const refresh = (v, w) => { const t = TYPES[w.type]; if (!t || document.hidden || v.zoom?.zoomed || (v.at && v.window().fixed)) return; if (!v.at || nowS() - v.at >= t.every - 1) v.load(); };
   const pushUndo = (snap) => { if (!B.draft) return; B.undo.push(snap || B.draft.widgets); syncUndoBtn(); };
   function close() {
-    clearInterval(B.tick); clearTimeout(B.turn);
+    clearInterval(B.tick); clearTimeout(B.turn); clearTimeout(B.flipTimer); B.flipTimer = 0;
     if (B.dragCleanup) { B.dragCleanup(); B.dragCleanup = null; }
     B.views.forEach((v) => v.close()); B.views.clear();
     B.zooms.forEach((z) => z.close()); B.zooms.clear();
@@ -551,10 +820,10 @@ PAGES.boards = (() => {
   }
   function fill(node, w) {
     const edit = !!B.draft, box = node.querySelector('.grid-stack-item-content');
-    const fullTitle = W.title(w);
-    box.innerHTML = `<div class="w-head">${edit ? '<div class="w-tbox"></div>' : `<div class="w-tw"><h3 class="w-title" title="${esc(fullTitle)}"></h3><span class="w-span muted" hidden></span></div>`}<div class="w-act">${edit
+    const fullTitle = W.title(w), hasFlip = !!TYPES[w.type]?.page, hasTbl = W.TABULAR.has(w.type);
+    box.innerHTML = `<div class="w-head">${edit ? '<div class="w-tbox"></div>' : `<div class="w-tw"><h3 class="w-title" title="${esc(fullTitle)}"></h3><span class="w-span muted" hidden></span><button type="button" class="w-back text" data-a="back" hidden></button></div>`}<div class="w-act">${edit
       ? `${widthSelectHtml(w)}<button type="button" class="w-ico" data-a="set" aria-label="設定" title="設定">${ICONS.settings}</button><button type="button" class="w-ico" data-a="dup" aria-label="複製" title="複製">${ICONS.copy}</button><button type="button" class="w-ico" data-a="rm" aria-label="移除" title="移除">${ICONS.trash}</button>`
-      : `<details class="w-dl"><summary class="w-ico" aria-label="下載" title="下載">${ICONS.download}</summary><div><button type="button" data-a="xlsx">Excel</button><button type="button" data-a="csv">CSV</button><button type="button" data-a="png">圖片</button></div></details><button type="button" class="w-ico" data-a="big" aria-label="放大" title="放大">${ICONS.expand}</button>`
+      : `${hasFlip ? '<button type="button" class="w-ico w-x" data-a="prev" aria-label="往前一期" title="往前一期" hidden>‹</button><button type="button" class="w-ico w-x" data-a="next" aria-label="往後一期" title="往後一期" hidden>›</button>' : ''}${hasTbl ? `<button type="button" class="w-ico w-x" data-a="tbl" aria-label="看表格" title="看表格" aria-pressed="false">${ICONS.table}</button>` : ''}<details class="w-dl"><summary class="w-ico" aria-label="下載" title="下載">${ICONS.download}</summary><div>${hasFlip ? '<button type="button" class="w-m" data-a="prev" hidden>往前一期</button><button type="button" class="w-m" data-a="next" hidden>往後一期</button>' : ''}${hasTbl ? '<button type="button" class="w-m" data-a="tbl">看表格</button>' : ''}<button type="button" data-a="xlsx">Excel</button><button type="button" data-a="csv">CSV</button><button type="button" data-a="png">圖片</button></div></details><button type="button" class="w-ico" data-a="big" aria-label="放大" title="放大">${ICONS.expand}</button>`
     }</div></div><div class="w-body"></div>`;
     if (edit) {
       wireInlineTitle(box.querySelector('.w-head'), w, node);
@@ -603,16 +872,27 @@ PAGES.boards = (() => {
     }
     const old = B.views.get(w.id); if (old) old.close();
     const oldZ = B.zooms.get(w.id); if (oldZ) { oldZ.close(); B.zooms.delete(w.id); }
-    const z = makeZoom(w);
-    const v = new W.View(box.querySelector('.w-body'), w, lookOf(B.draft || B.cur), false, z, curPage);
+    let v;
+    const z = makeZoom(w, {getFlip: () => v?.flip || null, getActual: () => v?.actual || null});
+    v = new W.View(box.querySelector('.w-body'), w, lookOf(B.draft || B.cur), false, z, curPage);
+    if (!edit) {
+      v.after = () => syncCardHead(node, w);
+      v.onResize = () => fitHead(box.querySelector('.w-head'));
+    }
     if (z) { B.zooms.set(w.id, z); z.on((_, reason) => { if (reason !== 'limit') v.load(!W.LINES.has(w.type)); }); }
-    B.views.set(w.id, v); v.load();
-    box.querySelector('.w-act').addEventListener('pointerdown', (e) => { if (e.target.closest('button,summary,select')) e.stopPropagation(); });
-    box.querySelector('.w-act').onclick = (e) => {
-      const btn = e.target.closest('[data-a]'); if (!btn) return;
+    B.views.set(w.id, v); if (!edit) syncCardHead(node, w); v.load();
+    const head = box.querySelector('.w-head');
+    head.querySelector('.w-act').addEventListener('pointerdown', (e) => { if (e.target.closest('button,summary,select')) e.stopPropagation(); });
+    head.onclick = (e) => {
+      const btn = e.target.closest('[data-a]'); if (!btn || btn.disabled) return;
       const a = btn.dataset.a;
       const menu = btn.closest('details'); if (menu) menu.open = false;
       if (a === 'big') enlarge(w);
+      else if (a === 'tbl') { v.toggleTable(); syncCardHead(node, w); }
+      else if (a === 'prev' || a === 'next' || a === 'back') {
+        const next = a === 'back' ? null : W.stepFlip(w, v.flip, a === 'prev' ? -1 : 1);
+        applyWidgetFlip(v, z, w, next, () => syncCardHead(node, w));
+      }
       else if (a === 'set') settings(w, () => fill(node, w));
       else if (a === 'dup') { pushUndo(); add({...copy(w), id: newId(), x: undefined, y: undefined}); }
       else if (a === 'rm') {
@@ -623,7 +903,7 @@ PAGES.boards = (() => {
         B.draft.widgets = B.draft.widgets.filter((x) => x !== w);
         sync();
         say(`已移除「${nm}」，按「復原」可以拿回來`);
-      } else saveAs(a, w, v.model, lookOf(B.cur), say, z && z.zoomed ? z.range : null, curPage());
+      } else { const ld = a === 'png' ? null : v.loaded; saveAs(a, w, v.model, lookOf(B.cur), say, ld ? ld.range : (z && z.zoomed ? z.range : null), ld ? ld.page : curPage(), ld ? ld.flip : v.flip, ld ? ld.actual : v.actual, v.asTable); }
     };
   }
   const place = (w, at = {}) => {
@@ -829,7 +1109,7 @@ PAGES.boards = (() => {
 
   // ---------------------------------------------------------------- 全螢幕
   function kiosk(on) {
-    B.kiosk = on; B.tmp = null; document.body.classList.toggle('kiosk', on);
+    B.kiosk = on; B.tmp = null; B.flip = null; document.body.classList.toggle('kiosk', on);
     if (on) { const r = document.documentElement.requestFullscreen; if (r) r.call(document.documentElement).catch(() => {}); } else if (document.fullscreenElement) document.exitFullscreen();
     render();
   }
@@ -851,6 +1131,7 @@ PAGES.boards = (() => {
     const edit = !!B.draft, b = B.draft || B.boards.find((x) => x.id === B.id) || listed()[0], view = $('#view');
     B.cur = b || null; if (b && !edit) B.id = b.id;
     if (edit || B.tmp && B.tmp.id !== b?.id) B.tmp = null;
+    if (edit || B.flip && B.flip.id !== b?.id) B.flip = null;
     $('#subtitle').textContent = edit
       ? '拖曳標題移動或並排（觸控請長按標題），拉四邊與四角調整大小，點抬頭直接改名'
       : b ? [b.category, B.can && !b.viewer ? '檢視者看不到' : '', B.can && !B.kiosk ? '按「編輯」可並排、縮放與改抬頭' : ''].filter(Boolean).join('・') : '';
@@ -889,7 +1170,7 @@ PAGES.boards = (() => {
   async function page(alive) {
     await vendors(); await reload();
     if (!alive()) return;
-    B.seen = nowS(); B.tmp = null; clearPlots();
+    B.seen = nowS(); B.tmp = null; B.flip = null; clearPlots();
     if (!B.draft) { const want = decodeURIComponent(location.hash.split('/')[1] || ''); if (B.boards.some((b) => b.id === want)) { B.id = want; if (!listed().some((b) => b.id === want)) B.cat = ''; } }
     render();
     onTheme(() => { B.views.forEach((v) => v.load(true)); B.openViews.forEach((v) => v.load(true)); });

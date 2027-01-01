@@ -22,12 +22,13 @@ const Zoom = (() => {
     if (!m) return NaN;
     return Math.floor(Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +(m[6] || 0)) / 1000) - off;
   };
-  const fmtRange = (f, t, daily = false, off = tzOff()) => {
-    if (daily) {
-      const a = fmtMD(f, off), b = fmtMD(Math.max(f, t - 1), off);
-      return a === b ? a : `${a} – ${b}`;
-    }
-    return `${fmtFull(f, off)} – ${fmtMD(f, off) === fmtMD(t, off) ? fmtHM(t, off) : fmtFull(t, off)}`;
+  const fmtRange = (f, t, daily = false, off = tzOff(), now = Math.floor(Date.now() / 1000)) => {
+    if (daily) return fmtDays(f, t, now, off);
+    const d1 = toLocal(f, off), d2 = toLocal(t, off), y = toLocal(now, off).getUTCFullYear();
+    const far = d1.getUTCFullYear() !== y || d2.getUTCFullYear() !== y;
+    const day = (d) => `${far ? d.getUTCFullYear() + '/' : ''}${d.getUTCMonth() + 1}/${d.getUTCDate()}`;
+    const a = day(d1), b = day(d2);
+    return `${a} ${fmtHM(f, off)} – ${a === b ? fmtHM(t, off) : `${b} ${fmtHM(t, off)}`}`;
   };
   const fmtFileSpan = (f, t, off = tzOff()) => {
     const d1 = toLocal(f, off), d2 = toLocal(t, off);
@@ -78,6 +79,96 @@ const Zoom = (() => {
     const a = toLocal(f, off), b = toLocal(Math.max(f, t - 1), off), y = toLocal(now, off).getUTCFullYear(), far = a.getUTCFullYear() !== y || b.getUTCFullYear() !== y;
     const one = (d) => `${far ? d.getUTCFullYear() + '/' : ''}${d.getUTCMonth() + 1}/${d.getUTCDate()}`;
     return one(a) === one(b) ? one(a) : `${one(a)}–${one(b)}`;
+  }
+
+  // ---------------------------------------------------------------- 翻期間（P0：不碰畫面，只用案場時區）
+  const month0 = (t, off = tzOff()) => { const d = toLocal(t, off); return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), 1) / 1000 - off; };
+  const addMonths = (m, dm, off = tzOff()) => { const d = toLocal(m, off); return Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + dm, 1) / 1000 - off; };
+  function spanHint(span, now = Math.floor(Date.now() / 1000), off = tzOff()) {
+    if (span === 'month' || span === 'last_month') return 'month';
+    if (['today', 'yesterday', '7d', '30d'].includes(span)) return 'days';
+    if (typeof span === 'string' && span.includes('~')) {
+      const [s1, s2] = span.split('~'), a = dayOf(s1, off), t = dayOf(s2, off);
+      if (Number.isFinite(a) && Number.isFinite(t) && t >= a) {
+        const b = t + D, d0 = Math.floor((now + off) / D) * D - off, curM = month0(now, off);
+        const mtd = a === curM && b === d0 + D && b - a > D;
+        return isFullMonth(a, b, off) || mtd ? 'month' : 'days';
+      }
+    }
+    return '';
+  }
+  const isFullMonth = (a, b, off = tzOff()) => a === month0(a, off) && b === addMonths(a, 1, off);
+  const canFlipNext = (span, now = Math.floor(Date.now() / 1000), off = tzOff()) => {
+    const r = pageRange(span, now, off);
+    if (!r) return false;
+    const d0 = Math.floor((now + off) / D) * D - off;
+    return r.end < d0 + D;
+  };
+  // 整頁時間與日曆期間翻一期（dir = -1 往前、+1 往後）；前後緊接不重疊也不漏，停在最新一期等於預設選項或回到原選項時換回代號
+  function flipSpan(span, dir, now = Math.floor(Date.now() / 1000), off = tzOff(), hint = '', base = '') {
+    const r = pageRange(span, now, off);
+    if (!r || (dir !== -1 && dir !== 1)) return null;
+    const d0 = Math.floor((now + off) / D) * D - off, curM = month0(now, off);
+    const a = r.from, b = r.end;
+    const mtd = a === curM && b === d0 + D && b - a > D;
+    const byMonth = hint === 'month' || (hint !== 'days' && (span === 'month' || span === 'last_month' || (r.custom && (isFullMonth(a, b, off) || mtd))));
+    if (byMonth) {
+      const nm = addMonths(month0(a, off), dir, off);
+      if (nm >= curM) return 'month';
+      const nmEnd = addMonths(nm, 1, off);
+      if (base) { const rb = pageRange(base, now, off); if (rb && rb.from === nm && rb.end === nmEnd) return base; }
+      return `${isoDay(nm, off)}~${isoDay(nmEnd - D, off)}`;
+    }
+    const days = Math.max(1, Math.round((b - a) / D));
+    let na = a + dir * days * D, nb = b + dir * days * D;
+    if (nb >= d0 + D) {
+      nb = d0 + D; na = nb - days * D;
+      if (days === 1) return 'today';
+      if (days === 7) return '7d';
+      if (days === 30) return '30d';
+    }
+    if (base) { const rb = pageRange(base, now, off); if (rb && rb.from === na && rb.end === nb) return base; }
+    return `${isoDay(na, off)}~${isoDay(nb - D, off)}`;
+  }
+  // 趨勢圖、綜合圖、散佈圖、分布圖：精確到分鐘的固定長度翻期；回到最新或原開始時間回傳 null（恢復自動更新）
+  function flipRange(cur, spanSec, dir, now = Math.floor(Date.now() / 1000), anchor = null) {
+    if (!spanSec || (dir !== -1 && dir !== 1)) return cur || null;
+    const mNow = Math.floor(now / 60) * 60;
+    const [a, b] = cur || [mNow - spanSec, mNow];
+    const na = a + dir * spanSec, nb = b + dir * spanSec;
+    const cap = anchor != null ? Math.min(mNow, anchor) : mNow;
+    if (dir > 0 && nb >= cap) return null;
+    return [na, nb];
+  }
+  // 用電量「看 n 格」翻期：維持使用者設定的格子大小；每月超過 12 格不能翻（伺服器上限 366 天）
+  function flipUsage(cur, bucket, n, dir, now = Math.floor(Date.now() / 1000), off = tzOff()) {
+    const cnt = Math.min(60, Math.max(2, +n || 14));
+    if (bucket === 'month' && cnt > 12) return {disabled: true, why: '超過 12 個月不能翻頁'};
+    if (dir !== -1 && dir !== 1) return cur || null;
+    if (bucket === 'month') {
+      const curM = month0(now, off), end0 = addMonths(curM, 1, off), from0 = addMonths(curM, -(cnt - 1), off);
+      const [a, b] = cur || [from0, end0];
+      const na = addMonths(a, dir * cnt, off), nb = addMonths(b, dir * cnt, off);
+      return dir > 0 && nb >= end0 ? null : [na, nb];
+    }
+    const unit = bucket === 'hour' ? 3600 : D;
+    const cur0 = Math.floor((now + off) / unit) * unit - off, end0 = cur0 + unit, from0 = end0 - cnt * unit;
+    const [a, b] = cur || [from0, end0];
+    const na = a + dir * cnt * unit, nb = b + dir * cnt * unit;
+    return dir > 0 && nb >= end0 ? null : [na, nb];
+  }
+  // 熱圖最近 n 天翻期；回到最新回傳 null
+  function flipDays(cur, n, dir, now = Math.floor(Date.now() / 1000), off = tzOff()) {
+    const days = Math.min(62, Math.max(1, +n || 14));
+    if (dir !== -1 && dir !== 1) return cur || null;
+    const d0 = Math.floor((now + off) / D) * D - off, end0 = d0 + D, from0 = end0 - days * D;
+    let a = from0, b = end0;
+    if (cur) {
+      const [s1, s2] = cur.split('~'), f = dayOf(s1, off), t = dayOf(s2, off);
+      if (Number.isFinite(f) && Number.isFinite(t)) { a = f; b = t + D; }
+    }
+    const na = a + dir * days * D, nb = b + dir * days * D;
+    return dir > 0 && nb >= end0 ? null : `${isoDay(na, off)}~${isoDay(nb - D, off)}`;
   }
 
   // ---------------------------------------------------------------- 純函式：範圍計算與貼齊
@@ -548,6 +639,7 @@ const Zoom = (() => {
     clampRange, stepZoom, stepPan, History, View,
     attachOverlay, attachUPlot, attachECharts,
     PAGE_NAMES, dayOf, isoDay, checkDays, pageRange, fmtDays,
+    month0, addMonths, isFullMonth, spanHint, canFlipNext, flipSpan, flipRange, flipUsage, flipDays,
     fmtRange, fmtFileSpan, fmtBucket, fmtInput, parseInput, coarseNote,
   };
 })();
