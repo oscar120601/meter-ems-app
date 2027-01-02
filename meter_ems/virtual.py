@@ -46,11 +46,15 @@ class VirtualCircuit(Circuit):
     alert: Rule | None = None
 
 
+class NameTaken(ValueError):
+    """還原虛擬點位時名稱已被別人使用，請使用者改新名稱。"""
+
+
 class Virtuals:
     """虛擬點位的設定，存在資料庫裡，改了馬上生效。"""
 
-    def __init__(self, q):
-        self.q, self.site, self.store, self.lock = q, q.site, q.store, threading.RLock()
+    def __init__(self, q, trash=None):
+        self.q, self.site, self.store, self.trash, self.lock = q, q.site, q.store, trash, threading.RLock()
         self.real = {c.id: c for c in self.site.circuits}
         self.broken: dict[str, str] = {}
         self.reload()
@@ -145,9 +149,10 @@ class Virtuals:
                 raise ValueError("找不到這個虛擬點位，可能已經刪除")
             if not i and len(old) >= MAX_VIRTUAL:
                 raise ValueError(f"虛擬點位最多 {MAX_VIRTUAL} 個")
+            trashed = self.trash.item_ids("virtual") if self.trash is not None else set()
             while not i:
                 x = "v-" + secrets.token_hex(4)
-                i = x if x not in old and x not in self.real else None
+                i = x if x not in old and x not in self.real and x not in trashed else None
             c = self.build(i, d)
             if any(r["name"] == c.name and r["id"] != i for r in self.rows()) or any(x.name == c.name for x in self.real.values()):
                 raise ValueError(f"已經有「{c.name}」，請換一個名稱")
@@ -160,14 +165,50 @@ class Virtuals:
             self.reload()
         return {"id": i, "text": c.text}
 
-    def remove(self, i: str) -> None:
+    def remove(self, i: str, who: str = "") -> None:
         with self.lock:
+            row = next((r for r in self.rows() if r["id"] == i), None)
+            if row is None:
+                raise ValueError("找不到這個虛擬點位，可能已經刪除")
+            if self.trash is not None:
+                self.trash.put("virtual", row["id"], row["name"], row, who)
             with self.store.lock:
                 n = self.store.db.execute("delete from virtual where id=?", (i,)).rowcount
                 self.store.db.commit()
             if not n:
                 raise ValueError("找不到這個虛擬點位，可能已經刪除")
             self.reload()
+
+    def restore(self, trash_id: int, who: str = "", new_name: str | None = None) -> dict:
+        if self.trash is None:
+            raise ValueError("找不到回收桶")
+        with self.lock:
+            row = self.trash.get(trash_id, "virtual")
+            if row is None:
+                raise ValueError("回收桶裡找不到這個虛擬點位，可能已經還原或過期")
+            p = dict(row["payload"])
+            vid = p["id"]
+            existing = self.rows()
+            if any(r["id"] == vid for r in existing):
+                self.trash.pop(trash_id)
+                return {"id": vid, "name": p["name"], "already": True, "message": f"「{p['name']}」還在，已移除回收桶裡多餘的紀錄"}
+            if len(existing) >= MAX_VIRTUAL:
+                raise ValueError(f"虛擬點位已經達到上限（{MAX_VIRTUAL} 個），請先刪除一個再還原")
+            if new_name is not None:
+                p["name"] = new_name.strip()[:60]
+            c = self.build(vid, p)
+            if any(r["name"] == c.name for r in existing) or any(x.name == c.name for x in self.real.values()):
+                raise NameTaken(f"已經有「{c.name}」，請輸入新名稱再還原")
+            keep = {"kind": p["kind"], "terms": [_term(t, p["kind"]) for t in p["terms"]],
+                    **({"quantity": p["quantity"], "den": [_term(t, "value") for t in p.get("den") or []]} if p["kind"] == "value" else {}),
+                    **({"alert": {"above": c.alert.above, "below": c.alert.below, "for_min": c.alert.for_s / 60}} if c.alert else {})}
+            with self.store.lock:
+                self.store.db.execute("insert into virtual(id, name, spec, note, who, made) values(?,?,?,?,?,?)",
+                                      (vid, c.name, json.dumps(keep, ensure_ascii=False), str(p.get("note") or "").strip()[:200], who or p.get("who", ""), int(time.time())))
+                self.store.db.commit()
+            self.trash.pop(trash_id)
+            self.reload()
+            return {"id": vid, "name": c.name, "text": c.text, "already": False}
 
     def preview(self, d: dict) -> dict:
         """還沒儲存前先算算看：現在的值、最近一天的用電量。"""

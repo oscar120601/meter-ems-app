@@ -7,12 +7,12 @@ const TR_REST = {place: '還沒分到空間', feeder: '沒有量到', equip: '�
 const TR_SHOW = 20, TR_FIRST = ['power_kw', 'energy_kwh'];                 // 點位先列幾個；功率和度數排前面
 
 /** 伺服器的合計，加上只有感測器的空間，排成樹：Map(代號 → 節點) */
-function trBuild(r) {
-  const N = new Map(), srv = new Map(r.nodes.map((n) => [n.key, n])), by = TR.view === 'equip' ? 'equip' : 'spot', of = TR.view === 'equip' ? 'eq.' : 'loc.';
+function trBuild(r, view = TR.view) {
+  const N = new Map(), srv = new Map(r.nodes.map((n) => [n.key, n])), by = view === 'equip' ? 'equip' : 'spot', of = view === 'equip' ? 'eq.' : 'loc.';
   const none = {kwh: null, kw: null, kw_miss: 0, prev_kwh: null, have: 0, need: 0, rest_kwh: null, check: '', note: ''};
   const add = (key, o) => { const n = {...none, ...o, key, kids: [], text: [o.name, tagOf(key)].join('\n')}; N.set(key, n); return n; };
   const real = SITE.circuits.filter((c) => c.role !== 'virtual');
-  if (TR.view === 'feeder') r.nodes.forEach((n) => add(n.key, n));
+  if (view === 'feeder') r.nodes.forEach((n) => add(n.key, n));
   else {
     add('total', srv.get('total'));
     spotList(by).forEach(([p, name, d]) => add(of + p, {kind: 'place', ...srv.get(of + p), name, parent: d ? of + p.slice(0, p.lastIndexOf('/')) : 'total'}));
@@ -26,7 +26,7 @@ function trBuild(r) {
   }
   real.forEach((c) => { const n = N.get(c.id); if (n) n.text += '\n' + c.quantities.map((q) => `${ownName(c.id + ':' + q)}\n${pointTag(c.id + ':' + q)}\n${SITE.quantities[q].name}`).join('\n'); });
   N.forEach((n) => { n.text = n.text.toLowerCase(); const p = N.get(n.parent); if (p) p.kids.push(n); });
-  const leaf = (n) => n.kind !== 'place' && TR.view !== 'feeder';
+  const leaf = (n) => n.kind !== 'place' && view !== 'feeder';
   N.forEach((n) => n.kids.sort((a, b) => leaf(a) - leaf(b) || byFloor(a.name, b.name)));
   return N;
 }

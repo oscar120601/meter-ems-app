@@ -6,6 +6,10 @@ import subprocess
 import sys
 import time
 import urllib.request
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from meter_ems import autostart  # noqa: E402
 
 exe = os.path.abspath(sys.argv[1])
 WIN = sys.platform == "win32"
@@ -55,6 +59,9 @@ try:
     wait(False, 20, "收集程式被強制結束")
     wait(True, 60, "已自動重新啟動")
     assert "已設定" in cli("autostart", "status")
+    got = next((p for _ in range(5) if (p := autostart.folder())), None)         # 更新版本時靠它找到舊資料夾
+    assert got and got.samefile(os.path.dirname(exe)), f"讀不出登記的資料夾：{got}"
+    print("OK: 讀得出登記的資料夾")
     assert "已經在執行" in cli("start")
 finally:
     cli("autostart", "off")

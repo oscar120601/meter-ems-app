@@ -1,6 +1,7 @@
 """把告警送到 Email 和 LINE。"""
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import smtplib
@@ -85,6 +86,8 @@ class Email:
             raise SendError("郵件伺服器不接受帳號密碼；Gmail 等信箱要用「應用程式密碼」") from None
         except smtplib.SMTPRecipientsRefused as e:
             raise SendError(f"郵件伺服器拒絕收件人：{'、'.join(e.recipients)}") from None
+        except UnicodeError:                        # 原本的訊息會帶出密碼裡的字
+            raise SendError("寄不出去：帳號、密碼或收件地址裡有郵件伺服器不收的字（例如中文）") from None
         except (OSError, smtplib.SMTPException, ValueError) as e:
             raise SendError(f"寄不出去：{e}") from None
         if refused:                                 # 其他人已收到，重寄會重複，只留下說明
@@ -119,8 +122,10 @@ class Line:
                 e.close()
                 if e.code != 409:                   # 409：這一則之前已經送成功
                     errors.append({400: "收件 ID 不對，或對方沒有加這個官方帳號好友", 401: "token 不對或已失效", 403: "這個帳號沒有發送權限", 429: "這個月的免費則數用完了，或送得太快"}.get(e.code, f"LINE 回應 HTTP {e.code}"))
-            except (OSError, ValueError) as e:
+            except OSError as e:
                 errors.append(f"連不到 LINE：{getattr(e, 'reason', e)}")
+            except (ValueError, http.client.HTTPException) as e:        # 原本的訊息會把整段 token 帶出來
+                errors.append("token 裡有不能用的字（例如換行、空白或中文），請重新複製" if isinstance(e, ValueError) else "LINE 的回應看不懂")
         if errors:
             raise SendError("；".join(dict.fromkeys(errors)))
 
@@ -152,7 +157,9 @@ class Heartbeat:
             self.last_ok, self.error = now, ""
         except urllib.error.HTTPError as e:             # 網址等於密碼，錯誤訊息不能帶出來
             self.error, self.next = f"監看服務回應 {e.code}", now + 60
-        except (OSError, ValueError):
+        except (http.client.InvalidURL, ValueError):
+            self.error, self.next = "網址的格式不對，請重新設定", now + 60
+        except (OSError, http.client.HTTPException):
             self.error, self.next = "連不到監看服務", now + 60
 
     def status(self) -> dict:

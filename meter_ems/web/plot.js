@@ -37,11 +37,11 @@ const Plot = (() => {
     if (!rows.length) return null;
     let lo = Infinity, hi = -Infinity;
     rows.forEach((r) => r.values.forEach((v) => { if (v != null) { if (v < lo) lo = v; if (v > hi) hi = v; } }));
-    const any = lo <= hi, seen = [lo, hi], bar = rows.some((r) => r.style === 'bar'), temp = rows.every((r) => r.unit === '°C');
+    const any = lo <= hi, seen = [lo, hi], bar = rows.some((r) => r.style === 'bar'), temp = rows.every((r) => r.temp ?? r.unit === '°C'), one = 1 / (rows[0].k || 1);        // one：換單位後，原本的「1」有多大
     if (!any) [lo, hi] = [0, 1];
     // 柱狀和面積從 0 畫起；只有溫度的軸例外，0°C 不代表「沒有」。只有線條時，數值離 0 不遠才帶到 0
     if (bar || !temp && (rows.some((r) => r.style === 'area') || lo >= 0 && lo < hi * .6)) { lo = Math.min(0, lo); hi = Math.max(0, hi); }
-    if (hi === lo) { const pad = Math.max(Math.abs(hi) * .05, .5); if (lo !== 0 || !bar) lo -= lo === 0 ? 0 : pad; hi += pad; }
+    if (hi === lo) { const pad = Math.max(Math.abs(hi) * .05, .5 * one); if (lo !== 0 || !bar) lo -= lo === 0 ? 0 : pad; hi += pad; }
     let step = nice((hi - lo) / 5), min = Math.floor(lo / step + 1e-9) * step;
     while (min + 5 * step < hi - 1e-9 * Math.max(1, Math.abs(hi))) { step = nice(step * 1.05); min = Math.floor(lo / step + 1e-9) * step; }
     let max = min + 5 * step;
@@ -55,6 +55,18 @@ const Plot = (() => {
     const e = (max - min) * 1e-9;
     return {min, max, step: (max - min) / 5, out: any && (seen[0] < min - e || seen[1] > max + e), bar, units: [...new Set(rows.map((r) => r.unit).filter(Boolean))]};
   }
+  // ---------------------------------------------------------------- 換單位（只換顯示）。u 是 {id, name, k, add}，標準值 = 顯示值 × k + add
+  const unitOf = (Q, id) => { const u = id && (Q.units || []).slice(1).find((x) => x[0] === id); return u ? {id, name: u[2], k: u[3], add: u[4]} : {id: '', name: Q.unit || '', k: 1, add: 0}; };
+  const toUnit = (v, u) => v == null ? null : u.id ? (v - u.add) / u.k : v;
+  const reUnit = (v, from, to) => tidy((v * from.k + from.add - to.add) / to.k);
+  const zeros = (u) => Math.max(0, Math.ceil(Math.log10(u.k) - 1e-9));       // 換成大單位，小數要多留幾位
+  const unitDigits = (d, u) => u.id ? Math.min(4, Math.max(0, d + Math.round(Math.log10(u.k)))) : d;
+  // 同一邊、同一種量用同一個單位，柱子和線的高低才能比。rows：[{side, kind, unit}]，照第一個的
+  const sameUnits = (rows) => rows.map((r) => rows.find((x) => x.side === r.side && x.kind === r.kind).unit || '');
+  // 資料點的大小。gap 是兩點在畫面上的距離（像素）；太密就不畫
+  const dotSize = (gap) => gap >= 8 - 1e-6 ? 7 : gap >= 4 - 1e-6 ? 4 : 0;
+  // 前後都沒有資料的單獨一筆：線畫不出來，要另外畫點。data 是 [[時間, 值]]
+  const alone = (data) => data.filter((x, i) => x[1] != null && data[i - 1]?.[1] == null && data[i + 1]?.[1] == null);
   // 圖下方要說的事：[{side, kind, text, unit}]
   function warnings(side, rows, r) {
     if (!r) return [];
@@ -65,5 +77,5 @@ const Plot = (() => {
     if (top.length > 1 && top[0][1] >= 10 * top.at(-1)[1]) out.push({side, kind: 'flat', unit: top.at(-1)[0], text: `${n}的 ${top.at(-1)[0]} 比 ${top[0][0]} 小很多，較小的那條會看起來是平的，建議換到另一邊`});
     return out;
   }
-  return {DAY, CELLS, IV, NAMES, every, ivBad, ivOptions, ivWhy, stepNote, usageCell, fam, nextSide, sides, val, axErr, axisRange, warnings};
+  return {DAY, CELLS, IV, NAMES, every, ivBad, ivOptions, ivWhy, stepNote, usageCell, fam, nextSide, sides, val, axErr, axisRange, unitOf, toUnit, reUnit, zeros, unitDigits, sameUnits, dotSize, alone, warnings};
 })();

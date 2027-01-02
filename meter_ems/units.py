@@ -76,6 +76,16 @@ def standard(dim: str) -> Unit:
     return next(iter(UNITS[dim].values()))
 
 
+def choices(dim: str) -> list[tuple[str, str, str, float, float]]:
+    """圖表可以換成哪些單位來顯示：(代號, 選單上的名稱, 圖上的短名稱, k, add)，第一個是標準單位。
+
+    只有一種的不給選。「0–1 的比例」是設備的寫法，不是人看圖用的單位，也不給選。
+    """
+    have = [u for u in UNITS[dim].values() if u.id != "ratio"]
+    short = [u.name.split("（")[0] for u in have]
+    return [(u.id, u.name, s if short.count(s) == 1 else u.name, u.k, u.add) for u, s in zip(have, short)] if len(have) > 1 else []
+
+
 # ---------------------------------------------------------------- 看懂別人寫的單位
 _SAME = {   # 其他寫法 → 單位代號。鍵是整理過的小寫；查的時候只看該量測項目能用的單位
     "l/s": "lps", "公升/秒": "lps", "l/sec": "lps", "l/min": "lpm", "公升/分": "lpm", "公升/分鐘": "lpm", "lit/min": "lpm", "l/h": "lph", "l/hr": "lph", "公升/時": "lph", "公升/小時": "lph",

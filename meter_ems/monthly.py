@@ -13,6 +13,7 @@ MONTH = re.compile(r"\d{4}-(0[1-9]|1[0-2])")
 MONTHS = 13                         # 可以選最近幾個月
 TOP = 10
 MAX_NOTE = 1000
+MIN_COMPLETE = 0.95                 # 和月報寄送用同一個 95% 門檻
 
 
 class Monthly:
@@ -86,8 +87,8 @@ class Monthly:
         by_id = q.kwh({c.id: c for c in cs + f.counted}.values(), t0, end)
         kwh = sum(by_id[c.id] for c in cs if c.id in by_id)
         began = self._began()
-        out = {"month": month, "from": t0, "to": t1, "start": start, "end": end, "done": done, "whole": whole, "days": days, "kwh": kwh, "per_day": kwh / days, "co2_kg": kwh * self.site.carbon_factor,
-               "carbon_factor": self.site.carbon_factor, "missing": [c.name for c in cs if c.id not in by_id], "from_branches": not any(c.role == "main" for c in cs)}
+        out = {"month": month, "from": t0, "to": t1, "start": start, "end": end, "done": done, "whole": whole, "days": days, "kwh": kwh, "per_day": kwh / days, "co2_kg": kwh * self.site.in_month(month).carbon_factor,
+               "carbon_factor": self.site.in_month(month).carbon_factor, "missing": [c.name for c in cs if c.id not in by_id], "from_branches": not any(c.role == "main" for c in cs)}
 
         # 每個月天數不同，一律用平均每天來比；沒滿一個月就不比
         def against(m):
@@ -130,8 +131,52 @@ class Monthly:
         ev = self.events.list(t0, end, meters=True)
         out["events"] = [{k: x[k] for k in ("from", "to", "kind_name", "title", "where", "note")} for x in ev[::-1]]
         out["quality"] = self._quality(t0, end)
+        if self.site.floor_m2:
+            out["eui"] = self._eui(month, out, now, began)
         out["points"] = self._points(out)
         return out
+
+    def _eui(self, month: str, out: dict, now: int, began: dict[str, int]) -> dict:
+        """全館每平方公尺用電：本月與往前連續 12 個月。從最近月份往前查，遇到不完整就停。"""
+        area = self.site.floor_m2
+        missing = out["missing"]
+        cs = self.q.total_circuits
+        all_from_start = lambda a: bool(cs) and all(began.get(c.id, 1 << 60) <= a + B15 for c in cs)
+        cur_from_start = all_from_start(out["from"])
+        month_eui = None if missing else out["kwh"] / area
+        eff_start = max(out["start"], max((began[c.id] // B15 * B15 for c in cs if c.id in began), default=out["start"]))
+        start_day = datetime.fromtimestamp(eff_start, self.tz).day
+        note = "missing" if missing else "partial" if not out["done"] else "from_day" if not (out["whole"] and cur_from_start) else ""
+
+        ms = [self._shift(month, -i) for i in range(11, -1, -1)]
+        qcs = list({c.id: c for c in self.q.total_circuits + self.q.flow.counted}.values())
+
+        cur_ok = bool(out["done"] and out["whole"] and cur_from_start and not missing and out["quality"]["rate"] is not None and out["quality"]["rate"] >= MIN_COMPLETE)
+        complete, total_kwh = (1, out["kwh"]) if cur_ok else (0, 0.0)
+
+        if cur_ok:
+            for m in reversed(ms[:-1]):
+                a, b = self.span(m)
+                if b > now or not all_from_start(a):
+                    break
+                ok, kwh_m = self.q._cached(("eui_m", m), DAY, lambda a=a, b=b: self._eui_past_month(a, b, cs, qcs))
+                if not ok:
+                    break
+                complete += 1
+                total_kwh += kwh_m
+
+        rolling12 = total_kwh / area if complete == 12 else None
+        ym = lambda m: f"{int(m[:4])}/{int(m[5:])}"
+        return {"floor_m2": area, "month": month_eui, "note": note, "start_day": start_day, "missing": list(missing),
+                "rolling12": rolling12, "complete_months": complete, "from_ym": ym(ms[0]), "to_ym": ym(ms[-1])}
+
+    def _eui_past_month(self, a: int, b: int, cs, qcs) -> tuple[bool, float]:
+        """檢查單一已結束月份是否完整並回傳總度數。"""
+        got = self.q.kwh(cs, a, b)
+        if any(c.id not in got for c in cs):
+            return False, 0.0
+        rate_m = self.quality.rates_for_spans(qcs, [(a, b)])[0]
+        return bool(rate_m is not None and rate_m >= MIN_COMPLETE), sum(got[c.id] for c in cs)
 
     def _began(self) -> dict[str, int]:
         first = self.store.first_seen()
@@ -146,16 +191,17 @@ class Monthly:
         m = self.money.month(month, limit=0)
         if m is None or m["max_kw"] is None:
             return None
-        ck = self.site.contract_kw
+        ck = m["contract_kw"]
         return {"kw": m["max_kw"], "at": m["max_at"], "contract_kw": ck, "ratio": m["max_kw"] / ck if ck else None, "over_count": m["over_count"], "over_days": m["over_days"], "days": m["days"], "who": m["who"][:5]}
 
     def _cost(self, month):
         """沒有設定電價種類或契約容量就不列，猜的電費不適合給業主看。"""
-        if self.site.tariff is None or not self.site.contract_kw:
+        x = self.site.in_month(month)
+        if x.tariff is None or not x.contract_kw:
             return None
         r = self.money.report(n=MONTHS)
         m = next((x for x in r["months"] if x["month"] == month), None)
-        return m and {k: m[k] for k in ("total", "basic", "energy", "over_cost", "pf", "pf_adjust", "per_kwh", "period_kwh", "coverage", "guess_kwh")} | {"plan_name": r["plan_name"], "rates_from": r["rates_from"], "periods": r["periods"]}
+        return m and {k: m[k] for k in ("total", "basic", "energy", "over_cost", "pf", "pf_adjust", "per_kwh", "period_kwh", "coverage", "guess_kwh")} | {"plan_name": m["plan_name"], "rates_from": m["rates_from"], "periods": r["periods"]}
 
     def _idle(self, t0, t1):
         r = self.an.idle_between(t0, t1, *self.site.work_hours)

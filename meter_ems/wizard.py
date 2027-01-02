@@ -24,7 +24,7 @@ import yaml
 from fastapi import APIRouter, HTTPException, Request, Response
 from pydantic import BaseModel, Field
 
-from . import config, drafts, importers, intake, intake_file, models, weather
+from . import config, drafts, importers, intake, intake_file, models, tariff, term_settings, weather
 from . import templates as T
 from . import units as U
 from .accounts import Tries, on_this_computer
@@ -58,11 +58,12 @@ CIRCUIT = ("name", "category", "area", "role", "channel", "three_phase")
 PLACED = ("path", "parent", "equip", "check", "note", "tag")       # 在哪裡、接在誰底下、屬於哪套設備。畫面沒送就不動檔案裡的
 NODE = ("name", "parent", "check", "note", "tag")
 SITE = ("title", "name", "contract_kw", "trend_min")
+BY_MONTH = "契約容量已經依月份設定，在這裡改會動到以前月份的電費。請到「系統設定」的「電價與契約容量」修改"
 MODBUS = "modbus-tcp"
 MAX_FILE = 5_000_000
 MAX_WAIT_S = 10          # 測試讀取時，每次最多等多久
 MQTT_WAIT_S = 20         # MQTT 是設備主動送，測試時最多等多久
-NOTE = "# 由設定精靈寫入。可以直接修改，改完要重新啟動；之前的版本在「設定紀錄」頁。\n"
+NOTE = "# 由{}寫入。可以直接修改，改完要重新啟動；之前的版本在「設定紀錄」頁。\n"
 
 
 class Auth(BaseModel):
@@ -142,6 +143,13 @@ class FileOut(Auth):
     kind: str = Field(max_length=20)
     rows: list[dict] | None = None
     now: dict | None = None
+
+
+def _kw(v) -> float:
+    try:
+        return float(v or 0)
+    except (TypeError, ValueError):
+        return -1.0
 
 
 def _pick(d: dict, keys) -> dict:
@@ -380,6 +388,7 @@ class Wizard:
         units = {dim: [{"id": u.id, "name": u.name, "k": u.k, "add": u.add} for u in us.values()] for dim, us in U.UNITS.items() if len(us) > 1}
         return {"rev": rev, "new": not rev, "restart": self.restart is not None,
                 "site": {k: (d.get("site") or {}).get(k) for k in SITE},
+                "contract": self._contract(d.get("site") or {}),
                 "lines": [show(x, LINE + OPTIONS.get(_proto(x), ())) | {"protocol": _proto(x)} | self._hide(x) for x in lines],
                 "devices": [show(x, DEVICE + CIRCUIT[1:] + PLACED + ("labels",)) | _role_now(x, x, tpls) | ({"circuits": [show(c, CIRCUIT + PLACED + ("labels",)) | _role_now(c, x, tpls) for c in x["circuits"]]} if x.get("circuits") else {})
                             if proto.get(str(x.get("line")), MODBUS) == MODBUS and not _own_points(x) else self._show_source(x, proto[str(x.get("line"))], show, tpls) for x in d.get("devices") or []],
@@ -388,6 +397,14 @@ class Wizard:
                 "weather": {k: wx.get(k) for k in WEATHER} | {"key": None, "saved": bool(wx.get("key") or wx.get("key_env"))}, "places": list(weather.PLACES),
                 "quantities": [{"id": q.id, "name": q.name, "unit": q.unit, "digits": q.digits, "dim": q.dim, "group": q.group, "states": q.states, "media": sorted(config.use_of([q.id]))} for q in QUANTITIES.values() if q.id != "calc"], "units": units,
                 "model": {"styles": intake.STYLES, "funcs": [[int(f[0]), f] for f in intake.FUNCS], "types": [[t, n] for n, t in intake.TYPES.items() if t]}} | self._known(tpls)
+
+    @staticmethod
+    def _contract(s: dict) -> dict | None:
+        """依月份改過契約容量時，這個月的值。這時精靈只能看，不能改。"""
+        if not tariff.by_month(s):
+            return None
+        now = term_settings.show(s)
+        return {"kw": None if "error" in now else next((x["kw"] for x in sorted(now["changes"], key=lambda x: x["from"], reverse=True) if "kw" in x and x["from"] <= now["now"]), now["first"]["kw"])}
 
     def _known(self, tpls: dict | None = None) -> dict:
         """型號選單，和自己加的型號。"""
@@ -580,8 +597,12 @@ class Wizard:
             raise ValueError("檔案沒有傳完整，請再選一次") from None
         return intake_file.read(name, raw, self._now(now).get("lines") or [], ask)
 
+    def _check(self, rows: list[dict], now: dict, here: bool) -> intake.Check:
+        by_month = tariff.by_month(self._file()[1].get("site") or {})
+        return intake.Check(intake.clean(rows), now, self.templates(), here, BY_MONTH if by_month else "")
+
     def intake_check(self, rows: list[dict], now: dict, here: bool = True) -> dict:
-        c = intake.Check(intake.clean(rows), now, self.templates(), here)
+        c = self._check(rows, now, here)
         return c.result() | {"problem": self._problem(c)}
 
     def _problem(self, c: intake.Check) -> str:
@@ -607,7 +628,7 @@ class Wizard:
         return bad(out) if out["devices"] else ""
 
     def intake_apply(self, rows: list[dict], now: dict, here: bool = True) -> dict:
-        c = intake.Check(intake.clean(rows), now, self.templates(), here)
+        c = self._check(rows, now, here)
         if why := self._problem(c):
             raise ValueError(f"加進去以後設定會讀不懂，所以沒有加入：{why}")
         return c.apply()
@@ -630,21 +651,43 @@ class Wizard:
             return intake_file.book(tpls, [r for r in intake.Now(self._now(now), tpls).rows if r["s"] == "line"] + rows), "找到的點位.xlsx"
         if kind != "issues":
             raise ValueError("沒有這種檔案")
-        res = intake.check(rows, self._now(now), tpls, here)["rows"]
+        res = self._check(rows, self._now(now), here).result()["rows"]
         keep = [(r, x) for r, x in zip(rows, res) if x["st"] in ("err", "warn") or r["s"] == "line"]      # 連線整張附上，改完才能單獨匯回
         return intake_file.book(tpls, [r for r, _ in keep], {i: "；".join(y["msg"] for y in x["issues"]) for i, (_, x) in enumerate(keep)}), "問題清單.xlsx"
 
     # ---------- 存檔 ----------
+    # same、parse、write、again 和「系統設定」頁共用。same 到 write 要在同一次 self.saving 裡做完
+    def same(self, rev: str) -> dict:
+        """設定檔的內容。和畫面打開時不是同一版就不給改。"""
+        now, d = self._file()
+        if now != rev:
+            raise ValueError("設定檔剛被別人改過。請重新整理這一頁再改，免得蓋掉對方的修改")
+        return d
+
+    def parse(self, d: dict) -> config.Site:
+        return config.parse(copy.deepcopy(d), self.path.parent / "templates", self.path.parent)
+
+    def write(self, d: dict, who: str, why: str) -> None:
+        self.history.note()                         # 直接改檔案還沒記到的，先留一版
+        try:
+            write_text(self.path, NOTE.format(why) + importers.dump_yaml(d), private=True)
+        except OSError as e:
+            raise ValueError(f"設定檔寫不進去：{e.strerror or e}。請確認 {self.path.parent} 可以寫入") from None
+        self.history.note(who, why)
+
+    def again(self) -> bool:
+        """重新啟動，新的設定才會生效。回傳能不能自動做。"""
+        if self.restart:
+            threading.Timer(.8, self.restart).start()       # 先把結果送回畫面
+        return self.restart is not None
+
     def save(self, b: Save, who: str, here: bool = True) -> dict:
         with self.saving:
-            rev, d = self._file()
-            if rev != b.rev:
-                raise ValueError("設定檔剛被別人改過。請重新整理這一頁再改，免得蓋掉對方的修改")
+            d = self.same(b.rev)
             new = self._build(d, b, here)
-            parse = lambda: config.parse(copy.deepcopy(new), self.path.parent / "templates", self.path.parent)
-            s = parse()
+            s = self.parse(new)
             if _name_roles(new, d, s):
-                s = parse()
+                s = self.parse(new)
             load = []
             for ln in s.lines:
                 devs = [x for x in s.devices if x.line is ln]
@@ -654,18 +697,11 @@ class Wizard:
             out = {"load": load, "devices": len(s.devices), "circuits": len(s.circuits), "points": len(s.point_ids()), "saved": False, "restart": False}
             if b.dry:
                 return out
-            self.history.note()                     # 直接改檔案還沒記到的，先留一版
-            try:
-                write_text(self.path, NOTE + importers.dump_yaml(new), private=True)
-            except OSError as e:
-                raise ValueError(f"設定檔寫不進去：{e.strerror or e}。請確認 {self.path.parent} 可以寫入") from None
-            self.history.note(who, "設定精靈")
+            self.write(new, who, "設定精靈")
             self.drafts.finish(b.drafts, who)
         if self.found:
             self.found[1].stop()
-        if self.restart:
-            threading.Timer(.8, self.restart).start()       # 先把結果送回畫面
-        return out | {"saved": True, "restart": self.restart is not None}
+        return out | {"saved": True, "restart": self.again()}
 
     def _build(self, d: dict, b: Save, here: bool = True) -> dict:
         d = copy.deepcopy(d)
@@ -696,6 +732,9 @@ class Wizard:
         site = _pick(b.site, SITE)
         if not site["name"]:
             raise ValueError("請填案場名稱")
+        was = d.get("site") or {}
+        if tariff.by_month(was) and _kw(site["contract_kw"]) != _kw(was.get("contract_kw")):
+            raise ValueError(BY_MONTH)
         d["site"] = _merge(d.get("site") or {"utc_offset_h": 8, "carbon_factor": 0.467, "raw_days": 90}, site)
         d["lines"], d["devices"] = lines, devs
         if b.nodes is not None:
@@ -715,7 +754,8 @@ class Wizard:
         return d
 
 
-def install(app, wz: Wizard, accounts) -> None:
+def install(app, wz: Wizard, accounts):
+    """回傳 gate 和 run，「系統設定」頁用同樣的規則。"""
     api = APIRouter(prefix="/api/wizard")
 
     def gate(request: Request, code: str) -> str:
@@ -859,3 +899,4 @@ def install(app, wz: Wizard, accounts) -> None:
         return run(wz.save, b, gate(request, b.code), on_this_computer(request))
 
     app.include_router(api)
+    return gate, run

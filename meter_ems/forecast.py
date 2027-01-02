@@ -11,7 +11,6 @@ from datetime import datetime
 
 from .analysis import best_fit
 from .store import B15
-from .tariff import OFF, PEAK, SAT, SEMI
 from .tree import add_up
 
 DAY = 86400
@@ -241,12 +240,13 @@ class Forecast:
 
     def _limit(self, d: int) -> float | None:
         """那天最嚴的契約容量。離峰日和週六可以用到另外訂的容量。"""
-        if not self.site.contract_kw:
+        x = datetime.fromtimestamp(d, self.tz).date()
+        ck = self.site.at(d).contract_kw
+        if not ck:
             return None
-        r = self.money.rates()
-        semi, sat, off = r.extra
-        room = {PEAK: 0, SEMI: semi, SAT: semi + sat, OFF: semi + sat + off}
-        return self.site.contract_kw + min(room[k] for k in r.day_periods(datetime.fromtimestamp(d, self.tz).date()))
+        r = self.money.rates("", f"{x:%Y-%m}")
+        room = r.room(0)
+        return ck + min(room[k] for k in r.day_periods(x))
 
     # ---------------------------------------------------------------- 結果
     def report(self, key: str = "total") -> dict:
@@ -318,7 +318,7 @@ class Forecast:
             seen = [v for d, v in [*top.items(), *part.items()] if d >= m0]
             rest_days = days[:left + 1]
             done = max(seen, default=None)
-            out["month_kw"] = {"so_far": done, "likely": max([*seen, *(r["kw"] for r in rest_days)]), "hi": max([*seen, *(r["kw_hi"] for r in rest_days)]), "contract_kw": self.site.contract_kw if key == "total" else None}
+            out["month_kw"] = {"so_far": done, "likely": max([*seen, *(r["kw"] for r in rest_days)]), "hi": max([*seen, *(r["kw_hi"] for r in rest_days)]), "contract_kw": self.site.at(now).contract_kw if key == "total" else None}
         out["cost"] = self._cost(out["month"], total, out["month_kwh"]) if key == "total" else None
         level = "low" if len(hist) < 28 or m["mape"] > .2 else "mid" if len(hist) < 56 or m["mape"] > .1 else "good"
         out |= {"ready": True, "days": days, "method": (METHODS | WARM)[m["method"]], "error": m["mape"], "error_kw": p and p["mape"], "checked": len(m["one"]), "level": level}
@@ -332,7 +332,7 @@ class Forecast:
             w.append(f"{'、'.join(miss[:3])}這個月沒有用電資料，預測會偏低")
         years = {datetime.fromtimestamp(r["day"], self.tz).year for r in days}
         if miss := sorted(y for y in years if not any(h.startswith(str(y)) for h in self.off_days | self.site.holidays)):
-            w.append(f"沒有 {'、'.join(map(str, miss))} 年的國定假日，那幾天會被當成上班日。請填在設定檔 site 的 holidays")
+            w.append(f"沒有 {'、'.join(map(str, miss))} 年的國定假日，那幾天會被當成上班日。請在「系統設定」填，或寫在設定檔 site 的 holidays")
         return out
 
     def _about(self, hist, m, sun, coming, warm: int) -> dict:
@@ -359,7 +359,8 @@ class Forecast:
 
     def _cost(self, month, total, span):
         """整月電費概估：流動電費用這個月到目前的平均單價。"""
-        if self.site.tariff is None or not self.site.contract_kw:
+        x = self.site.in_month(month)
+        if x.tariff is None or not x.contract_kw:
             return None
         m = next((x for x in self.money.report()["months"] if x["month"] == month), None)
         if not m or m["kwh"] <= 0 or time.time() - self.q.month0(time.time()) < 3 * DAY:

@@ -878,7 +878,7 @@ const ctx = {{
   toDate: () => '2026-12-29', hm: () => '12:00', md: () => '12/29', kwh: (v) => String(v),
   isGroup: (id) => id === 'total' || id.startsWith('cat.'),
   groupName: (s) => s, circuitOf: (id) => SITE.circuits.find((c) => c.id === id),
-  ownName: () => '', qOf: (k) => k.slice(k.lastIndexOf(':') + 1), numbered: (x) => x || [],
+  ownName: () => '', pointTag: () => '', qOf: (k) => k.slice(k.lastIndexOf(':') + 1), numbered: (x) => x || [],
   nowS: () => 1800000000, api: async () => ({{}}),
   el: () => box,
   srcList: (q) => SITE.circuits.filter((c) => c.quantities.includes(q)).map((c) => [c.id, c.name, c.category]),

@@ -16,9 +16,10 @@ from .templates import ConfigError
 
 HIDE = re.compile(r"password|token|secret|url|headers|username|community|^key(_env)?$", re.I)
 KEEP = 300
-LABEL = {"site": "案場", "lines": "線路", "devices": "設備", "circuits": "迴路", "alerts": "告警", "backup": "備份", "monthly_mail": "月報寄送", "chillers": "冰水系統", "clock": "主機時間", "contract_kw": "契約容量", "tariff": "電價",
+BY_MONTH = ("site", "changes")                  # 依月份生效的契約容量、電價、碳排係數，用月份當路徑
+LABEL = {"site": "案場", "lines": "線路", "devices": "設備", "circuits": "迴路", "alerts": "告警", "backup": "備份", "monthly_mail": "月報寄送", "chillers": "冰水系統", "clock": "主機時間", "contract_kw": "契約容量", "changes": "依月份", "tariff": "電價",
          "host": "位址", "port": "連接埠", "unit": "站號", "template": "電表範本", "interval_s": "讀取週期", "slow_interval_s": "慢速週期", "name": "名稱", "category": "分類", "area": "樓層", "role": "角色",
-         "channel": "輸入", "holidays": "假日", "workdays": "補班日", "work_hours": "上班時間", "carbon_factor": "碳排係數", "points": "點位", "scale": "倍率", "address": "位址", "path": "位置階層", "parent": "上層迴路", "nodes": "配電盤", "equip": "設備", "check": "確認狀態", "note": "備註", "tag": "點名", "labels": "點位名稱",
+         "channel": "輸入", "holidays": "假日", "workdays": "補班日", "work_hours": "上班時間", "report_by": "月報製作單位", "floor_m2": "全館面積", "carbon_factor": "碳排係數", "points": "點位", "scale": "倍率", "address": "位址", "path": "位置階層", "parent": "上層迴路", "nodes": "配電盤", "equip": "設備", "check": "確認狀態", "note": "備註", "tag": "點名", "labels": "點位名稱",
          "type": "型別", "function": "功能碼", "word_order": "字組順序", "max_gap": "合併讀取", "manual": "手冊", "style": "位址寫法", "shift": "位址差", "checked": "核對日期", "label": "名稱", "at": "手冊上的位址"}
 
 
@@ -28,6 +29,8 @@ def _flat(x, path=()) -> dict[tuple, object]:
         items = x.items()
     elif isinstance(x, list) and x and all(isinstance(v, dict) and v.get("id") is not None for v in x):
         items = ((v["id"], v) for v in x)
+    elif path == BY_MONTH and isinstance(x, list) and x and all(isinstance(v, dict) and v.get("from") for v in x):
+        items = ((f"{v['from']} 起", {k: y for k, y in v.items() if k != "from"}) for v in x)
     else:
         return {path: x}
     out = {}
@@ -45,7 +48,7 @@ def diff(a: dict[str, str], b: dict[str, str]) -> list[dict]:
         except yaml.YAMLError:
             x, y = {}, {(): "格式有誤"}
         head = [] if f == "site.yaml" else [f"型號 {next((d[('name',)] for d in (y, x) if d.get(('name',))), Path(f).name)}"]
-        gone = lambda p, other: next((p[:i] for i in range(1, len(p)) if not any(q[:i] == p[:i] for q in other)), p)
+        gone = lambda p, other: p if p[:2] == BY_MONTH else next((p[:i] for i in range(1, len(p)) if not any(q[:i] == p[:i] for q in other)), p)
         seen = set()
         for p in sorted(set(x) | set(y)):
             if p in x and p in y and x[p] == y[p]:

@@ -1,6 +1,6 @@
 'use strict';
 // 虛擬點位：把迴路加加減減，或用公式算出新的點位
-const VM = {form: null, msg: null};
+const VM = {form: null, msg: null, trash: false};
 // 上下限用哪個量：電表加減看功率，點位計算看算出來的值
 const alertUnit = (r) => SITE.quantities[r.kind === 'meter' ? 'power_kw' : r.quantity].unit;
 const alertText = (r) => { const a = r.alert, u = esc(alertUnit(r)); return `告警：${[a.above == null ? '' : `高於 ${a.above} ${u}`, a.below == null ? '' : `低於 ${a.below} ${u}`].filter(Boolean).join('或')}，持續 ${a.for_min} 分鐘`; };
@@ -12,19 +12,22 @@ async function virtualPage(alive) {
   const main = realCircuits().filter((c) => c.role === 'main'), F = VM.form;
   $('#subtitle').textContent = '用現有的點位算出新的數值，不用另外裝設備';
   const val = (r) => r.quantities.filter((q) => !SITE.quantities[q].counter).map((q) => { const v = live[r.id + ':' + q], Q = SITE.quantities[q]; return v ? `${esc(valText(q, v.v, Math.max(1, Q.digits)))}${v.stale ? '（舊值）' : ''}` : '—'; }).join('、');
-  $('#view').innerHTML = `${F ? '<section class="card" id="vm-edit"></section>' : `<div class="tools"><button type="button" class="main" id="vm-add">新增虛擬點位</button>${main.length ? '<button type="button" id="vm-rest">新增「未計量用電」（總表減全部分路）</button>' : ''}</div>`}
+  $('#view').innerHTML = `${F ? '<section class="card" id="vm-edit"></section>' : `<div class="tools"><button type="button" class="main" id="vm-add">新增虛擬點位</button>${main.length ? '<button type="button" id="vm-rest">新增「未計量用電」（總表減全部分路）</button>' : ''}<button type="button" id="vm-trash" style="margin-left:auto">${VM.trash ? '隱藏回收桶' : '回收桶'}</button></div>`}
   <section class="card"><div><h2>虛擬點位</h2><p class="muted">用現有的點位算出新的數值，不用另外裝設備。建立後可以看趨勢、放進儀表板、匯出和做節能比較；不會算進總用電，避免重複。</p></div>${VM.msg ? `<p role="status" class="${VM.msg[1]}">${esc(VM.msg[0])}</p>` : ''}
   ${list.length ? `<div class="scroll"><table class="stack"><thead><tr><th scope="col">名稱</th><th scope="col">公式</th><th scope="col">現在</th><th scope="col">備註</th><th scope="col">最後修改</th><th scope="col">動作</th></tr></thead><tbody>${list.map((r, i) => `<tr><th scope="row">${esc(r.name)}${r.alert ? `<br><span class="muted" style="font-weight:400">${alertText(r)}</span>` : ''}</th><td class="wrap">${r.error ? `<span class="bad-t">⛔ 停用：${esc(r.error)}</span>` : r.text.length > 90 ? `<details><summary>${r.terms.length + (r.den || []).length} 個來源</summary>${esc(r.text)}</details>` : esc(r.text)}</td><td>${r.error ? '—' : val(r)}</td><td class="wrap">${esc(r.note)}</td><td>${r.who ? esc(r.who) + '，' : ''}${when(r.made)}</td><td>${r.error ? '' : `<button type="button" class="text" data-see="${esc(r.id)}" data-q="${esc(r.quantities.find((q) => !SITE.quantities[q].counter) || '')}">看趨勢</button> `}<button type="button" data-e="${i}">修改</button> <button type="button" data-x="${i}">刪除</button></td></tr>`).join('')}</tbody></table></div>` : '<p class="empty">還沒有虛擬點位</p>'}
-  <p class="muted">只要有一個來源缺資料，那一段就不計算。最大、最小在 15 分鐘以上的間隔，是取每 15 分鐘平均裡的最大、最小。</p></section>`;
+  <p class="muted">只要有一個來源缺資料，那一段就不計算。最大、最小在 15 分鐘以上的間隔，是取每 15 分鐘平均裡的最大、最小。</p></section>
+  ${VM.trash ? '<section class="card" id="vm-tcard"><h2>虛擬點位回收桶</h2><p class="muted" id="vt-note">保留 90 天，最多 50 個，超過會自動刪除最舊的。</p><p role="status" id="vt-msg"></p><div id="vt-list" class="scroll"><p class="muted">載入中…</p></div></section>' : ''}`;
   const open = (f) => { VM.form = f; VM.msg = null; $('#view').innerHTML = ''; go(); };
   if ($('#vm-add')) $('#vm-add').onclick = () => open({name: '', kind: 'meter', terms: [{id: realCircuits()[0].id, k: 1}], den: [], quantity: 'temp_c', note: ''});
   if ($('#vm-rest')) $('#vm-rest').onclick = () => open({name: '未計量用電', kind: 'meter', terms: [...main.map((c) => ({id: c.id, k: 1})), ...realCircuits().filter((c) => c.role === 'branch').map((c) => ({id: c.id, k: -1}))], den: [], quantity: 'temp_c', note: '總表減全部分路'});
+  if ($('#vm-trash')) $('#vm-trash').onclick = () => { VM.trash = !VM.trash; go(); };
   document.querySelectorAll('[data-e]').forEach((b) => b.onclick = () => open({den: [], quantity: 'temp_c', ...JSON.parse(JSON.stringify(list[+b.dataset.e]))}));
   document.querySelectorAll('[data-x]').forEach((b) => b.onclick = async () => {
-    if (!b.dataset.sure) { b.dataset.sure = 1; b.textContent = '確定刪除？儀表板用到它的地方會變空白'; return; }
-    try { await post('virtual/remove', {id: list[+b.dataset.x].id}); SITE = await api('site'); VM.msg = ['已刪除', 'good']; } catch (e) { VM.msg = [e.message, 'bad-t']; }
+    if (!b.dataset.sure) { b.dataset.sure = 1; b.textContent = '確定刪除？會移到回收桶，90 天內可以還原'; return; }
+    try { await post('virtual/remove', {id: list[+b.dataset.x].id}); SITE = await api('site'); VM.msg = ['已移到回收桶，90 天內可從「回收桶」還原', 'good']; } catch (e) { VM.msg = [e.message, 'bad-t']; }
     go();
   });
+  if (VM.trash) loadVirtualTrash(alive);
   wireTrend($('#view'));
   if (F) virtualForm($('#vm-edit'), F, open);
 }
@@ -63,3 +66,32 @@ function virtualForm(el, F, open) {
   draw();
 }
 PAGES.virtual = ['虛擬點位', virtualPage, 30000];
+async function loadVirtualTrash(alive) {
+  try {
+    const r = await api('virtual/trash');
+    if (!alive() || !$('#vt-list')) return;
+    $('#vt-note').textContent = `保留 ${r.keep_days} 天，最多 ${r.keep_max} 個，超過會自動刪除最舊的。`;
+    $('#vt-list').innerHTML = r.items.length ? `<table class="stack"><thead><tr><th scope="col">名稱</th><th scope="col">誰刪的</th><th scope="col">刪除時間</th><th scope="col">剩餘</th><th scope="col">動作</th></tr></thead><tbody>${r.items.map((x) => `<tr data-vt="${x.id}" data-vname="${esc(x.name)}"><th scope="row">${esc(x.name)}</th><td>${esc(x.who || '—')}</td><td>${toDate(x.deleted).slice(0, 4)}/${when(x.deleted)}</td><td>剩 ${x.days_left} 天</td><td><button type="button" data-vr="${x.id}">還原</button></td></tr>`).join('')}</tbody></table>` : '<p class="empty">回收桶是空的</p>';
+    document.querySelectorAll('[data-vr]').forEach((btn) => btn.onclick = async () => {
+      const id = +btn.dataset.vr, td = btn.closest('td'), oldName = btn.closest('tr').dataset.vname;
+      const run = async (newName) => {
+        try {
+          const res = await post('virtual/restore', newName == null ? {id} : {id, name: newName});
+          SITE = await api('site');
+          VM.msg = [res.message || `已還原「${res.name}」`, 'good'];
+          go();
+        } catch (e) {
+          if (e.message.includes('輸入新名稱')) {
+            td.innerHTML = `<form class="seg"><input type="text" maxlength="60" required value="${esc(oldName + '（還原）')}" aria-label="新名稱"><button type="submit">用新名稱還原</button><button type="button">取消</button></form>`;
+            td.querySelector('form').onsubmit = (ev) => { ev.preventDefault(); run(td.querySelector('input').value.trim()); };
+            td.querySelector('[type=button]').onclick = () => loadVirtualTrash(alive);
+            td.querySelector('input').focus();
+          } else {
+            $('#vt-msg').className = 'bad-t'; $('#vt-msg').textContent = e.message;
+          }
+        }
+      };
+      run(null);
+    });
+  } catch (e) { if ($('#vt-msg')) { $('#vt-msg').className = 'bad-t'; $('#vt-msg').textContent = e.message; } }
+}

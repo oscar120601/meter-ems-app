@@ -1,8 +1,8 @@
 name: 測試與打包
-# 私人專案每月的免費額度有限，Windows 算 2 倍、Mac 約 10 倍，PR 不自動跑檢查（由審查時在本機跑完整測試），所以：
-#   合併到 main 且版本號還沒發佈過：跑 Linux、Windows、Mac、容器、資料庫，全過才發佈。
-#   合併到 main 但版本號已經發佈過：什麼都不跑。
-#   手動按「Run workflow」：預設只跑 Linux 測試和資料庫測試；勾「完整檢查」才加跑 Windows、Mac、容器。手動跑都不發佈。
+# 這個檔案同時存在私人專案（oscar120601/meter-ems）和公開專案（oscar120601/meter-ems-app），PR 不自動跑檢查（由審查時在本機跑完整測試），所以：
+#   推送到公開專案的 main 且版本號還沒發佈過：跑 Linux、Windows、Mac、容器、資料庫，全過才發佈；版本號已經發佈過就什麼都不跑。
+#   推送到私人專案的 main：不自動執行，避免消耗私人專案免費額度。
+#   手動按「Run workflow」：兩邊都保留；預設只跑 Linux 測試和資料庫測試；勾「完整檢查」才加跑 Windows、Mac、容器。手動跑都不發佈。
 on:
   push:
     branches: [main]
@@ -21,6 +21,7 @@ permissions:
   contents: read
 jobs:
   plan:
+    if: github.event_name == 'workflow_dispatch' || github.repository == 'oscar120601/meter-ems-app'
     runs-on: ubuntu-latest
     outputs:
       run: ${{ steps.see.outputs.run }}
@@ -103,6 +104,8 @@ jobs:
           $d = "$env:RUNNER_TEMP\電表 EMS"
           Expand-Archive (Get-Item dist\*.zip) $d
           python packaging/smoke_test.py http://127.0.0.1:8600 "$d\MeterEMS\MeterEMS.exe" start
+          python packaging/bring_test.py "$d\MeterEMS\MeterEMS.exe"
+          if ($LASTEXITCODE) { exit 1 }
           Push-Location "$d\MeterEMS"
           copy sites\demo.yaml sites\site.yaml
           python "$env:GITHUB_WORKSPACE\packaging\autostart_test.py" .\MeterEMS.exe
@@ -130,6 +133,7 @@ jobs:
           ./MeterEMS check --site sites/demo.yaml
           # 上一步只關掉啟動檔，試用模式的程式還在，要先結束才不會占用連接埠
           pkill -x MeterEMS; sleep 3
+          "$pythonLocation/bin/python" "$GITHUB_WORKSPACE/packaging/bring_test.py" ./MeterEMS
           cp sites/demo.yaml sites/site.yaml
           "$pythonLocation/bin/python" "$GITHUB_WORKSPACE/packaging/autostart_test.py" ./MeterEMS
       - uses: actions/upload-artifact@v7

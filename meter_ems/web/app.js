@@ -217,9 +217,10 @@ async function overview(alive, first) {
     });
     pageClean.push(() => { OV.req++; OV.err = ''; OV.view?.close(); OV.view = null; });
     clearPlots();
-    $('#view').innerHTML = `<div class="stack" id="ov-top"></div>
+    $('#view').innerHTML = `<section class="card" id="ov-bring" hidden></section><div class="stack" id="ov-top"></div>
     <section class="card" id="ov-curve"><div class="head"><h2>今天的功率變化（kW）</h2><div class="legend"><span><i class="key" style="background:var(--c1)"></i>今天</span><span><i class="key" style="background:var(--prev)"></i>昨天</span></div></div><div class="zbar" id="ov-zbar"></div><div id="day"></div><div id="ov-zinput"></div></section>
     <div class="row" id="ov-bot"></div>`;
+    brCard();
     OV.view.attachBar($('#ov-zbar'), {always: true});
     OV.view.attachInput($('#ov-zinput'));
   }
@@ -258,8 +259,16 @@ const T = {range: '24h', iv: 0, quantity: 'power_kw', by: 'q', spot: '', equip: 
 const MAX_PER_CHART = 6, MAX_TOTAL_LINES = 12;
 const trendColor = (idx) => Theme.palette('delta')[idx % 6];
 const isGroup = (id) => id === 'total' || /^(cat|loc|eq)\./.test(id) || !!SITE.boards?.[id];
+// 整頁位置能選的：空間和設備的每一層
+const isSpot = (id) => SITE.places.includes(id) || (SITE.equips || []).includes(id);
+// 「cat.空調@loc.A 棟」是位置和分類都符合的合計。拆成 [分類, 位置]，不是這種代號就回傳 null
+function crossOf(id) {
+  if (!id.startsWith('cat.') || SITE.categories.includes(id.slice(4))) return null;
+  for (const m of id.matchAll(/@(?=(?:loc|eq)\.)/g)) { const cat = id.slice(0, m.index), at = id.slice(m.index + 1); if (SITE.categories.includes(cat.slice(4)) && isSpot(at)) return [cat, at]; }
+  return null;
+}
 // 合計的名字：代號第一個點後面就是名稱；沒有電表的盤用盤名
-const groupName = (id) => id === 'total' ? '總用電' : SITE.boards?.[id] || id.slice(id.indexOf('.') + 1).replaceAll('/', ' ');
+const groupName = (id) => { const x = id.includes('@') && crossOf(id); return x ? `${groupName(x[1])} ${x[0].slice(4)}` : id === 'total' ? '總用電' : SITE.boards?.[id] || id.slice(id.indexOf('.') + 1).replaceAll('/', ' '); };
 const label = (k) => { const i = k.lastIndexOf(':'), id = k.slice(0, i); return id === 'total' ? '總用電' : isGroup(id) ? groupName(id) + '（合計）' : ownName(k) || (SITE.circuits.find((c) => c.id === id) || {}).name || id; };
 // 可以選的對象：合計、位置、虛擬點位、迴路。每一項是 [代號, 名稱, 說明, 組別]
 function sources(want) {
@@ -268,7 +277,14 @@ function sources(want) {
   return [...(sum ? [['total', '總用電', '', ''], ...SITE.categories.map((c) => ['cat.' + c, c + '（合計）', '', '分類合計']), ...SITE.places.map((p) => [p, label(p + ':x'), '位置', '位置合計']), ...(SITE.equips || []).map((p) => [p, label(p + ':x'), '設備', '設備合計']), ...Object.keys(SITE.boards || {}).map((p) => [p, label(p + ':x'), '配電盤', '配電盤合計'])] : []),
     ...SITE.circuits.filter((c) => c.role === 'virtual' && has(c)).map((c) => row(c, '虛擬點位')), ...SITE.circuits.filter((c) => c.role !== 'virtual' && has(c)).map((c) => row(c, '單一迴路'))];
 }
-const sourceOptions = (sel) => { const g = new Map(); sources(['power_kw', 'energy_kwh']).forEach((x) => g.set(x[3], [...(g.get(x[3]) || []), x])); return [...g].map(([n, l]) => { const o = l.map(([id, name]) => `<option value="${esc(id)}" ${id === sel ? 'selected' : ''}>${esc(name)}</option>`).join(''); return n ? `<optgroup label="${n}">${o}</optgroup>` : o; }).join(''); };
+const sourceOptions = (sel, onlyPower = false) => {
+  const hasP = (id) => !onlyPower || (isGroup(id)
+    ? (SITE.sums ? (SITE.sums[id] || []).some(([p]) => (SITE.circuits.find((c) => c.id === p)?.quantities || []).includes('power_kw')) : true)
+    : (SITE.circuits.find((c) => c.id === id)?.quantities || []).includes('power_kw'));
+  const g = new Map();
+  sources(['power_kw', 'energy_kwh']).filter(([id]) => hasP(id)).forEach((x) => g.set(x[3], [...(g.get(x[3]) || []), x]));
+  return [...g].map(([n, l]) => { const o = l.map(([id, name]) => `<option value="${esc(id)}" ${id === sel ? 'selected' : ''}>${esc(name)}</option>`).join(''); return n ? `<optgroup label="${n}">${o}</optgroup>` : o; }).join('');
+};
 const qOf = (k) => k.slice(k.lastIndexOf(':') + 1);
 // 顏色跟著點位走：加減其他點位時，原本的顏色不變（同一張圖最多 6 條、全部最多 12 條）
 function toggle(key) {
@@ -425,7 +441,7 @@ async function go() {
   if (first) { pageClean.forEach((f) => f()); pageClean = []; clearPlots(); $('#view').innerHTML = '<p class="empty">讀取中…</p>'; $('#subtitle').textContent = ''; }
   shown = id; $('#title').textContent = title; document.title = title + '｜' + sysTitle();
   document.querySelectorAll('nav a').forEach((a) => a.hash === '#' + id ? a.setAttribute('aria-current', 'page') : a.removeAttribute('aria-current'));
-  if (document.querySelector(`#more a[href="#${id}"]`)) $('#more').open = true;
+  Menu.at(id, title, first);
   if (first && innerWidth > 900) document.querySelector('nav a[aria-current]')?.scrollIntoView({block: 'nearest'});
   const keepError = () => (shown === 'trend' && T.err) || (shown === 'overview' && OV.err);
   try { await fn(alive, first); if (alive() && !keepError()) $('#error').hidden = true; }
@@ -434,9 +450,7 @@ async function go() {
 }
 async function start() {
   try { ME = await api('me'); if (ME.login && !ME.user) return showLogin(); SITE = await api('site'); } catch { $('#error').textContent = '連不到收集主機，5 秒後再試。'; $('#error').hidden = false; setTimeout(start, 5000); return; }
-  $('#error').hidden = true; showBrand(); $('#demo').hidden = !SITE.demo;
-  try { $('#more').open = localStorage.getItem('menu-more') === '1'; } catch { /* 瀏覽器不給存就每次收起來 */ }
-  $('#more summary').onclick = () => { try { localStorage.setItem('menu-more', $('#more').open ? '0' : '1'); } catch { /* 同上 */ } };
+  $('#error').hidden = true; showBrand(); $('#demo').hidden = !SITE.demo; brEntry();
   showWho(); addEventListener('hashchange', go); go();
 }
 addEventListener('DOMContentLoaded', start);

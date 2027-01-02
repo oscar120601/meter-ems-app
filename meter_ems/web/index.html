@@ -5,32 +5,40 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>能源管理系統</title>
 <script src="theme.js"></script>
+<script src="menu.js"></script>
 <link rel="stylesheet" href="vendor/uPlot.min.css">
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
 <nav aria-label="主選單">
-  <div class="brand"><strong id="sys-title">能源管理系統</strong><span id="site-name"></span></div>
+  <button type="button" class="text" id="nav-hide" aria-expanded="true" aria-controls="nav-box">收起選單</button>
+  <div class="nav-bar">
+    <div class="brand"><strong id="sys-title">能源管理系統</strong><span id="site-name"></span><span id="nav-now"></span></div>
+    <button type="button" id="nav-open" aria-expanded="false" aria-controls="nav-box">選單</button>
+  </div>
+  <div id="nav-box">
   <div class="nav-links">
-    <div class="menu" role="group" aria-label="日常查看">
-      <span>日常查看</span>
+    <details class="menu" id="menu-day" open>
+      <summary>日常查看<span class="here"></span></summary>
       <a href="#overview">總覽</a>
       <a href="#boards">儀表板</a>
       <a href="#trend">歷史趨勢</a>
       <a href="#tree">用電階層</a>
-    </div>
-    <div class="menu" role="group" aria-label="分析與報表">
-      <span>分析與報表</span>
+    </details>
+    <details class="menu" id="menu-ana" open>
+      <summary>分析與報表<span class="here"></span></summary>
       <a href="#usage">用電分析</a>
       <a href="#issues">異常迴路</a>
       <a href="#forecast">用電預測</a>
       <a href="#monthly">用電月報</a>
       <a href="#export">匯出資料</a>
-    </div>
-    <details class="menu" id="more">
-      <summary>設定與維護</summary>
+    </details>
+    <details class="menu" id="menu-more">
+      <summary>設定與維護<span class="here"></span></summary>
       <a href="#setup">設定精靈</a>
+      <a href="#config">系統設定</a>
       <a href="#comm">點位與通訊</a>
+      <a href="#handover">點交總表</a>
       <a href="#alerts">告警與備份</a>
       <a href="#quality">資料品質</a>
       <a href="#fix">數值修正</a>
@@ -43,9 +51,10 @@
     <div id="who" hidden><span></span><button type="button" class="text">登出</button></div>
     <label class="look"><span>外觀</span><select id="theme-pick" aria-label="外觀"><option value="auto">跟隨系統</option><option value="light">淺色</option><option value="dark">深色</option></select></label>
   </div>
+  </div>
 </nav>
 <main>
-  <header><div><h1 id="title"></h1><p id="subtitle" class="muted"></p></div><span id="demo" class="chip" hidden>試用模式，數值為模擬資料　<a class="link" href="#setup">接上自己的電表</a></span></header>
+  <header><button type="button" id="nav-show" aria-expanded="false" aria-controls="nav-box">選單</button><div><h1 id="title"></h1><p id="subtitle" class="muted"></p></div><span id="demo" class="chip" hidden>試用模式，數值為模擬資料　<a class="link" href="#setup">接上自己的電表</a><a class="link" id="bring-in" href="#bring" hidden>從舊版帶入</a></span></header>
   <p id="error" class="banner" role="alert" hidden></p>
   <div id="view"></div>
 </main>
@@ -59,9 +68,11 @@
 <script src="chiller.js"></script>
 <script src="alerts.js"></script>
 <script src="quality.js"></script>
+<script src="handover.js"></script>
 <script src="fix.js"></script>
 <script src="events.js"></script>
 <script src="tree.js"></script>
+<script src="pick.js"></script>
 <script src="virtual.js"></script>
 <script src="monthly.js"></script>
 <script src="forecast.js"></script>
@@ -75,5 +86,9 @@
 <script src="wizard_grid.js"></script>
 <script src="wizard_model.js"></script>
 <script src="wizard.js"></script>
+<script src="bring.js"></script>
+<script src="site_settings.js"></script>
+<script src="term_settings.js"></script>
+<script src="notice_settings.js"></script>
 </body>
 </html>
