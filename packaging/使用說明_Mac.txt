@@ -35,12 +35,24 @@
 
 其他指令（BACnet、OPC UA、SNMP、告警測試、備份還原、API 金鑰）和 Windows 版相同，
 把 MeterEMS.exe 換成 ./MeterEMS 即可，寫法見
-https://github.com/oscar120601/meter-ems 的 README。
+https://github.com/oscar120601/meter-ems-app 的 README。
+
+更新版本
+  1. 先關掉舊版。有設定自動啟動的，先在舊資料夾執行 ./MeterEMS autostart off。
+  2. 新版解壓縮到另一個資料夾，雙擊「啟動.command」。
+  3. 畫面會自動找附近的舊版。出現「找到舊版的資料」時，按「核對並帶入」，
+     核對後按「帶入並開始收集」。沒有找到時，按右上角的「從舊版帶入」，自己選舊資料夾。
+     Mac 詢問能不能讀取「下載項目」或「桌面」時，請按允許。
+  舊資料夾只會被複製，不會改動；先確認資料都對，再決定要不要刪掉它。
+  以前的自動備份不會帶過來，還在舊資料夾的 data/backups。
+  有設定自動啟動的，最後在新資料夾執行 ./MeterEMS autostart on。
+  也可以手動複製：先關掉舊版，把舊的 sites/site.yaml、sites/templates 和整個 data 複製到新資料夾。
+  data 要整個複製，只複製 site.db 可能會少資料。
+  退回舊版時，帳號的停用和到期日會失效，那些帳號又能登入。退回前先刪除，或重設密碼。
 
 注意
   終端機視窗關掉就會停止收集。
   收集期間程式會避免 Mac 閒置睡眠，但闔上螢幕還是會睡眠，請保持打開並接上電源。
-  資料存在 data/site.db。更新版本時，把舊資料夾的 sites/site.yaml、sites/templates 和 data
-  （含 API 金鑰）複製到新資料夾。
+  資料存在 data/site.db。
   同一個閘道器埠不要同時跑另一套收集軟體。
   給別人看之前，先在「帳號」頁建立管理者，之後所有人都要登入。只能用在內部網路。

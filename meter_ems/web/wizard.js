@@ -50,11 +50,12 @@ function wzWeather() {
   <p class="muted">授權碼要自己到<a href="https://opendata.cwa.gov.tw/" target="_blank" rel="noopener">氣象資料開放平臺</a>免費申請。這台電腦要能上網，連不上時預測照常，只是不看天氣。${out.length ? '' : '室外溫度計要先在「電表與點位」加入，才會出現在選單。'}</p></section>`;
 }
 const WZ_TREND = [[5, '5 分鐘', 3], [15, '15 分鐘', 9], [30, '30 分鐘', 18], [60, '1 小時', 36]];
-const wzTrendGB = m => (m || 15) === 15 ? '1.4' : '2.8';
+const wzTrendGB = m => (m || 15) === 15 ? '2.1' : '3.9';
 function wzSite() {
   const s = WZ.data.site;
-  return `<section class="card wz"><h2>案場資料</h2><div class="tools" data-site>${wzField('系統名稱（顯示在左上角）', 'title', s.title, 'maxlength="30" placeholder="能源管理系統" style="width:240px"')}${wzField('案場名稱', 'name', s.name, 'maxlength="60" style="width:280px"')}${wzField('契約容量（kW，不知道可以先空白）', 'contract_kw', s.contract_kw, 'type="number" min="0" step="any" style="width:200px"')}
+  return `${WZ.data.new && BR.ok ? '<section class="card wz"><h2>已經有舊版了？</h2><p>不用重新設定，可以<a class="link" href="#bring">從舊版帶入</a>設定和歷史資料。</p></section>' : ''}<section class="card wz"><h2>案場資料</h2><div class="tools" data-site>${wzField('系統名稱（顯示在左上角）', 'title', s.title, 'maxlength="30" placeholder="能源管理系統" style="width:240px"')}${wzField('案場名稱', 'name', s.name, 'maxlength="60" style="width:280px"')}${WZ.data.contract ? '' : wzField('契約容量（kW，不知道可以先空白）', 'contract_kw', s.contract_kw, 'type="number" min="0" step="any" style="width:200px"')}
   <label>趨勢多久記一筆<select data-k="trend_min">${wzOpt(WZ_TREND.map(([m, n, y]) => [m, `${n}，存 ${y} 年`]), s.trend_min || 15)}</select></label></div>
+  ${WZ.data.contract ? `<p class="muted">契約容量現在是 ${WZ.data.contract.kw == null ? '沒有' : `${nf(WZ.data.contract.kw, Number.isInteger(WZ.data.contract.kw) ? 0 : 1)} kW`}，已經依月份設定，請到<a href="#config/price">系統設定</a>改。</p>` : ''}
   <p class="muted">每個點位最多存 315,360 筆，存滿才刪最舊的，所以間隔越長存得越久。每 100 個點位存滿約 <span id="wz-gb">${wzTrendGB(s.trend_min)}</span> GB。讀電表的速度不變，需量和電費照樣用 15 分鐘計算。</p></section>
   ${wzWeather()}${wiEntry()}`;
 }
@@ -148,11 +149,15 @@ async function wzSave(b) {
   let r, boot;
   try { boot = (await api('health').catch(() => ({}))).boot; r = await wzPost('save', wzBody(false)); } catch (e) { b.disabled = false; return wzSay(e.message); }
   WZ.data = null; WZ.results = {}; WZ.find = {}; WZ.undo = null; WZ.used = [];
-  if (!r.restart) { $('#view').innerHTML = '<section class="card wz"><h2 class="good">已存檔</h2><p>請關掉這套系統再重新開啟，新的設定才會生效。</p></section>'; return; }
-  $('#view').innerHTML = '<section class="card wz"><h2>已存檔，正在重新啟動…</h2><p class="muted" role="status">通常不到一分鐘，完成後會自動打開總覽。</p></section>';
+  wzRestart(r.restart, boot, '#overview', '總覽');
+}
+// 存檔之後：等系統重新啟動好，再打開 hash 那一頁。不能自動重新啟動的，請使用者自己重開
+function wzRestart(auto, boot, hash, name) {
+  if (!auto) { $('#view').innerHTML = '<section class="card wz"><h2 class="good">已存檔</h2><p>請關掉這套系統再重新開啟，新的設定才會生效。</p></section>'; return; }
+  $('#view').innerHTML = `<section class="card wz"><h2>已存檔，正在重新啟動…</h2><p class="muted" role="status">通常不到一分鐘，完成後會自動打開${name}。</p></section>`;
   clearTimeout(timer); const end = Date.now() + 120000;
   const wait = async () => {
-    try { const h = await (await fetch('api/health')).json(); if (h.boot && h.boot !== boot) { location.hash = '#overview'; location.reload(); return; } } catch { /* 還在重新啟動 */ }
+    try { const h = await (await fetch('api/health')).json(); if (h.boot && h.boot !== boot) { location.hash = hash; location.reload(); return; } } catch { /* 還在重新啟動 */ }
     if (Date.now() < end) setTimeout(wait, 1500);
     else if ($('#view [role=status]')) { $('#view [role=status]').className = 'bad-t'; $('#view [role=status]').textContent = '兩分鐘了還沒有啟動。設定已經存好，請看主機上這套系統視窗的訊息，或關掉再重新開啟。'; }
   };
@@ -202,15 +207,19 @@ function wzClick(b) {
   if (a === 'add-c') { const used = new Set(d.circuits.map((c) => c.channel)); let ch = 1; while (used.has(ch) && ch < wzTpl(d).channels) ch++; d.circuits.push({id: wzNewId(`${d.id}-${ch}`), name: `迴路 ${d.circuits.length + 1}`, channel: ch, three_phase: false}); }
   if (a) wzDraw();
 }
+// 現在不能設定：說明原因；不是在主機上操作時，先輸入設定碼。load 是用設定碼再試一次
+function wzAsk(e, load) {
+  if (e.message !== '請輸入設定碼') { $('#view').innerHTML = `<section class="card wz"><h2>現在不能設定</h2><p>${esc(e.message)}</p></section>`; return; }
+  $('#view').innerHTML = `<section class="card wz" style="max-width:560px"><h2>輸入設定碼</h2><p>你不是在執行這套系統的那台電腦上操作。設定碼顯示在那台電腦的視窗裡；容器版請執行 <b>docker compose logs meter-ems</b>。</p><form class="form tools" style="align-items:stretch"><label>設定碼<input name="code" autocomplete="off" required></label><button type="submit" class="main">繼續</button><p role="status"></p></form></section>`;
+  onSubmit($('#view form'), async (f) => { WZ.code = f.code.trim(); try { await load(); } catch (x) { throw new Error(x.message === '請輸入設定碼' ? '設定碼不對' : x.message); } go(); });
+}
 async function wizardPage(alive) {
   $('#subtitle').textContent = '填好連線和設備就能開始收集，不必改設定檔';
   if (!WZ.data) {
     try { const d = await wzPost('load'); if (!alive()) return; d.site.name ??= ''; WZ.data = d; WZ.up = null; WZ.first = d.devices.map((x) => x.id); WZ.step = 0; WZ.results = {}; WZ.find = {}; WZ.imp = WZ.undo = WZ.mod = null; WZ.used = []; }
     catch (e) {
       if (!alive()) return;
-      if (e.message !== '請輸入設定碼') { $('#view').innerHTML = `<section class="card wz"><h2>現在不能設定</h2><p>${esc(e.message)}</p></section>`; return; }
-      $('#view').innerHTML = `<section class="card wz" style="max-width:560px"><h2>輸入設定碼</h2><p>你不是在執行這套系統的那台電腦上操作。設定碼顯示在那台電腦的視窗裡；容器版請執行 <b>docker compose logs meter-ems</b>。</p><form class="form tools" style="align-items:stretch"><label>設定碼<input name="code" autocomplete="off" required></label><button type="submit" class="main">繼續</button><p role="status"></p></form></section>`;
-      onSubmit($('#view form'), async (f) => { WZ.code = f.code.trim(); try { await wzPost('load'); } catch (x) { throw new Error(x.message === '請輸入設定碼' ? '設定碼不對' : x.message); } go(); });
+      wzAsk(e, () => wzPost('load'));
       return;
     }
   }

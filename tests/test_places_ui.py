@@ -13,7 +13,7 @@ def line(name, start):
     return next(x for x in (WEB / name).read_text(encoding="utf-8").splitlines() if x.startswith(start))
 
 
-BASE = "\n".join(["const document = {addEventListener() {}}, PAGES = {}, ME = {}, DAY = 86400;", *(line("app.js", x) for x in ("const esc", "const isGroup", "const groupName", "const qOf", "const label")),
+BASE = "\n".join(["const document = {addEventListener() {}}, PAGES = {}, ME = {}, DAY = 86400;", *(line("app.js", x) for x in ("const esc", "const isGroup", "const isSpot", "const groupName", "const qOf", "const label")),
                   *(x for x in (WEB / "app.js").read_text(encoding="utf-8").splitlines() + (WEB / "analysis.js").read_text(encoding="utf-8").splitlines() if re.match(r"const circuitOf\b", x))])
 SITE = """
 const c = (id, name, spot, more = {}) => ({id, name, spot, quantities: ['power_kw', 'energy_kwh'], role: 'branch', category: '照明', ...more});

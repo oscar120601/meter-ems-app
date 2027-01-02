@@ -267,7 +267,8 @@ def _opts(tpls: dict, lines: list[str]) -> dict:
 class Check:
     """檢查全部的列。結果放在 out：和 rows 一樣長，每一列一種狀態，不會少算任何一列。"""
 
-    def __init__(self, rows: list[dict], now: dict, tpls: dict, here: bool = True):
+    def __init__(self, rows: list[dict], now: dict, tpls: dict, here: bool = True, keep_kw: str = ""):
+        self.keep_kw = keep_kw                      # 契約容量不能在這裡改的原因
         self.now, self.tpls, self.here = Now(now, tpls), tpls, here
         self.rows = [{**r, "v": {k: unicodedata.normalize("NFC", str(x)).strip()[:MAX_TEXT] for k, x in (r.get("v") or {}).items() if k in NAMES[r["s"]] and str(x or "").strip()}} for r in rows]
         self.said = [dict(r["v"]) for r in self.rows]                                      # 人填的原文，下面檢查時會整理 rows
@@ -352,6 +353,8 @@ class Check:
             p["contract"] = _number(t)
             if p["contract"] is None or p["contract"] <= 0:
                 self.err(i, "契約容量（kW）", f"契約容量「{t}」不是大於 0 的數字")
+            elif self.keep_kw and p["contract"] != _number(plain(self.now.site.get("contract_kw") or 0)):
+                self.err(i, "契約容量（kW）", self.keep_kw)
         if t := v.get("趨勢多久記一筆"):
             p["trend"] = TRENDS.get(pick(t, TRENDS) or "") or (int(t) if t in ("5", "15", "30", "60") else None)
             if not p["trend"]:

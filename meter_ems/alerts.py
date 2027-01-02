@@ -16,7 +16,7 @@ from pathlib import Path
 from . import notify
 from .quantities import ELECTRIC, QUANTITIES
 from .store import B15
-from .tariff import PERIODS, Rates, Tariff
+from .tariff import PERIODS, Rates
 from .templates import ConfigError
 
 log = logging.getLogger("meter_ems")
@@ -128,7 +128,7 @@ class Alerts:
         cs = [c for c in self.q.power_circuits if "power_kw" in c.points]
         live = self.q.live()
         cur = [x["v"] for c in cs if (x := live.get(f"{c.id}:power_kw")) and not x["stale"]]
-        if not cs or not cur or not self.site.contract_kw:
+        if not cs or not cur or not self.site.at(now).contract_kw:
             return None
         t0 = int(now) // B15 * B15
         s = self.store.series([f"{c.id}:power_kw" for c in cs], t0, int(now) + 1, B15, self.q.off)
@@ -141,18 +141,17 @@ class Alerts:
                 "sure": t0 not in self.store.thin([f"{c.id}:power_kw" for c in cs], t0, int(now) + 1, f)}         # 這一格只讀到一兩筆時，推估不準
 
     def _demand(self, now):
-        d = self.demand(now)
-        if d is None:
+        d, t0 = self.demand(now), int(now) // B15 * B15 - B15
+        if d is None and (self.site.at(now).contract_kw or not self.site.at(t0).contract_kw):       # 這個月起取消契約的，上個月最後一格還是要看
             return
-        if d["elapsed"] >= 180 and d["sure"] and d["predict_kw"] >= self.cfg.contract_ratio * d["limit_kw"]:
+        if d and d["elapsed"] >= 180 and d["sure"] and d["predict_kw"] >= self.cfg.contract_ratio * d["limit_kw"]:
             end = datetime.fromtimestamp(d["from"] + B15, self.tz)
             yield Bad("demand:near", "warn", "快超約", f"照目前用電，{end:%H:%M} 這 15 分鐘的需量約 {d['predict_kw']:,.0f} kW，契約容量 {d['limit_kw']:,.0f} kW（{d['period']}）。現在功率 {d['now_kw']:,.0f} kW")
-        t0 = d["from"] - B15
         power = self.q.members("total", "power_kw")
-        last = self.q.group_series(self.q.pieces("total", "power_kw"), "power_kw", t0, d["from"], B15)
+        last = self.q.group_series(self.q.pieces("total", "power_kw"), "power_kw", t0, t0 + B15, B15)
         v = last[0].get(t0)
         x, _ = self._limit_at(t0)
-        if v is not None and v > x and last[1].get(t0) == 1 and t0 not in self.store.thin([f"{c}:power_kw" for c in power], t0, d["from"]):
+        if v is not None and x and v > x and last[1].get(t0) == 1 and t0 not in self.store.thin([f"{c}:power_kw" for c in power], t0, t0 + B15):
             a = datetime.fromtimestamp(t0, self.tz)
             yield Bad(f"demand:over:{a:%Y%m%d}", "bad", "已經超約", f"{a:%m/%d %H:%M} 起的 15 分鐘平均 {v:,.0f} kW，契約容量 {x:,.0f} kW。這個月會有超約附加費")
 
@@ -160,12 +159,12 @@ class Alerts:
         """登記換表之後，下一次檢查就重新判斷。"""
         self._meter_at = 0.0
 
-    def _limit_at(self, t) -> tuple[float, str]:
-        """那個時間可用的契約容量，和屬於哪個時段。"""
-        t_ = self.site.tariff or Tariff()
-        d = datetime.fromtimestamp(t, self.tz)
-        k = Rates(t_.plan, t_).day_periods(d.date())[d.hour]
-        return self.site.contract_kw + {"semi": t_.semi_kw, "sat": t_.semi_kw + t_.sat_kw, "off": t_.semi_kw + t_.sat_kw + t_.off_kw}.get(k, 0), k
+    def _limit_at(self, t) -> tuple[float | None, str]:
+        """那個時間可用的契約容量，和屬於哪個時段。那個月沒有契約容量就是 None。"""
+        now, d = self.site.at(t), datetime.fromtimestamp(t, self.tz)
+        r = Rates(now.card.plan, now.card)
+        k = r.day_periods(d.date())[d.hour]
+        return r.room(now.contract_kw)[k] if now.contract_kw else None, k
 
     def _rules(self):
         """設定檔的上下限，加上虛擬點位自己的。回傳 (不正常的, 目前沒有讀值而無法判斷的 key, 虛擬點位的 key)。"""
@@ -375,6 +374,6 @@ class Alerts:
             c.close()
         return {"now": now, "days": days, "alerts": [dict(zip(("id", "key", "level", "title", "detail", "from", "to"), r)) | {"sent": [ch.name for ch in self.cfg.channels if f"{ch.id}:on" in r[7].split(",")]} for r in rows],
                 "channels": [{"name": ch.name, "to": len(ch.to), "last_ok": self.state[ch.id]["last_ok"], "error": self.state[ch.id]["error"]} for ch in self.cfg.channels],
-                "rules": {"offline_min": self.cfg.offline_s / 60, "contract_ratio": self.cfg.contract_ratio, "contract_kw": self.site.contract_kw, "disk_free_gb": self.cfg.disk_free_gb, "custom": len(self.cfg.rules)},
+                "rules": {"offline_min": self.cfg.offline_s / 60, "contract_ratio": self.cfg.contract_ratio, "contract_kw": self.site.at(now).contract_kw, "disk_free_gb": self.cfg.disk_free_gb, "custom": len(self.cfg.rules)},
                 "heartbeat": self.cfg.heartbeat.status() if self.cfg.heartbeat else None,
                 "demand": self.demand(now), "backup": self.backup.status() if self.backup else None}

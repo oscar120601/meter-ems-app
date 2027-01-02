@@ -4,11 +4,12 @@ from __future__ import annotations
 import getpass
 import os
 import plistlib
+import re
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
-from xml.sax.saxutils import escape
+from xml.sax.saxutils import escape, unescape
 
 TASK = "MeterEMS"
 LABEL = "local.meter-ems"
@@ -81,6 +82,32 @@ def off() -> str:
     else:
         raise ValueError("這個系統沒有設定過自動啟動")
     return "已取消自動啟動，背景的收集也停止了。"
+
+
+def task_folder(out: bytes) -> str:
+    """從 schtasks 印出的內容找資料夾。它寫著 UTF-16，實際上常用主控台的編碼，所以一種一種試。"""
+    for enc in ("utf-16",) if out[:2] in (b"\xff\xfe", b"\xfe\xff") else ("utf-8", "oem", "mbcs"):
+        try:
+            m = re.search(r"<WorkingDirectory>(.*?)</WorkingDirectory>", out.decode(enc), re.S)
+        except (UnicodeError, LookupError):             # 後兩種只有 Windows 有
+            continue
+        return unescape(m[1]).strip() if m else ""
+    return ""
+
+
+def folder() -> Path | None:
+    """開機自動啟動登記在哪個資料夾。只讀；沒有設定或讀不懂就當作沒有。"""
+    try:
+        if sys.platform == "win32":
+            r = subprocess.run(["schtasks", "/Query", "/TN", TASK, "/XML"], capture_output=True, timeout=2)
+            p = task_folder(r.stdout) if r.returncode == 0 else ""
+        elif sys.platform == "darwin":
+            p = plistlib.loads(PLIST.read_bytes()).get("WorkingDirectory")
+        else:
+            p = ""
+        return Path(p) if isinstance(p, str) and p and "\0" not in p and Path(p).is_absolute() else None
+    except Exception:                                   # 內容壞掉時，plistlib 丟出的錯誤種類很多
+        return None
 
 
 def status() -> str:

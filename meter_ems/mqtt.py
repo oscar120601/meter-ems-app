@@ -183,3 +183,8 @@ class MqttWorker(threading.Thread):
                         "circuits": len(d.circuits), "state": state, "last_ok": t, "error": self.down, "retry_at": None,
                         "unsupported": len(bad)})
         return out
+
+    def unsupported_points(self) -> set[str]:
+        """目前收不到合法值的點位 pid 集合（只讀記憶體）。"""
+        with self.lock:
+            return set(self.bad_paths)

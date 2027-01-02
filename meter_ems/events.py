@@ -17,7 +17,7 @@ class Events:
 
     def _members(self, key: str) -> set[str]:
         """這個對象包含哪些實際的迴路。"""
-        cs = self.q.groups.get(key, [key])
+        cs = self.q.members(key, None)
         return {p.rsplit(":", 1)[0] for c in cs for p in self.q.sources(c)} or set(cs)
 
     def name(self, key: str) -> str:

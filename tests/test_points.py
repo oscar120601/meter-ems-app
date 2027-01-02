@@ -192,9 +192,12 @@ def test_cost_by_circuit_adds_up_to_the_feeders(open_site):
 def test_live_value_on_the_dashboard_uses_the_same_sums():
     src = (WEB / "widgets.js").read_text(encoding="utf-8")
     fn = src[src.index("  function now(live, key) {"):src.index("  // 同一個來源在每張圖用同一格顏色")]
+    real = src[src.index("  const sumsOf = "):src.index("  /** 取一個小部件的資料")]
     got = _run_node(f"""
 const srcOf = (k) => k.slice(0, k.lastIndexOf(':')), qOf = (k) => k.slice(k.lastIndexOf(':') + 1), group = (s) => s.startsWith('cat.') || s === 'old';
 const SITE = {{sums: {{'cat.a': [['PW', ['PS']], ['L1', []]]}}}};
+const where = () => '', extra = new Map();
+{real}
 {fn}
 const v = (v, stale = false) => ({{v, t: 5, stale}});
 console.log(JSON.stringify([now({{'PW:power_kw': v(20), 'PS:power_kw': v(6), 'L1:power_kw': v(3)}}, 'cat.a:power_kw'),

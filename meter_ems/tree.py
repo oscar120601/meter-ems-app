@@ -20,6 +20,11 @@ UNPLACED = "還沒分到空間"            # 總盤扣掉下層之後多出來�
 VIEWS = {"place": "loc.", "equip": "eq."}
 
 
+def cross(cat: str, where: str) -> str:
+    """位置（或設備）和用電分類都符合的合計代號，例如「cat.空調@loc.A 棟」。只在查詢時用，不會存起來。"""
+    return f"{cat}@{where}"
+
+
 def _split(text: str) -> list[str]:
     return [x.strip() for x in text.split("/") if x.strip()]
 
@@ -116,6 +121,7 @@ class Flow:
         self.spots = [k for k in self.places if k in spots]                 # 選單用：只列真的有用電的位置，不列位置底下的分類
         self.equips = [k for k in self.sets if k.startswith("eq.")]
         self.pieces = lru_cache(None)(self._pieces)
+        self._spots = {*self.spots, *self.equips}
         self.units = lru_cache(None)(self._units)
 
     def _links(self) -> None:
@@ -182,6 +188,29 @@ class Flow:
                     rest.setdefault(of + "/".join(xs[:n]), {})[c.id] = 1
         return {k: list(v) for k, v in [*out.items(), *sorted(rest.items(), key=lambda x: _natural(x[0]))]}
 
+    def is_spot(self, key: str) -> bool:
+        """整頁位置能選的：空間或設備的某一層。"""
+        return key in self._spots
+
+    def both(self, key: str) -> tuple[str, str] | None:
+        """「分類@位置」拆成 (分類, 位置)；不是這種代號就回傳 None。名稱裡本來就有 @ 也分得出來。"""
+        if not key.startswith("cat.") or key in self.sets:
+            return None
+        for m in re.finditer("@(?=loc\\.|eq\\.)", key):
+            cat, where = key[:m.start()], key[m.end():]
+            if cat in self.sets and where in self._spots:
+                return cat, where
+        return None
+
+    def has(self, key: str) -> bool:
+        return key in self.sets or key in self.boards or self.both(key) is not None
+
+    def inside(self, key: str) -> set[str]:
+        """餘額算在這個合計裡的電表。"""
+        if two := self.both(key):
+            return set(self.sets[two[0]]) & set(self.sets[two[1]])
+        return set(self.sets.get(key, ()))
+
     def _have(self, q: str | None) -> dict[str, None]:
         return {c.id: None for c in self.counted if q is None or q in c.points}
 
@@ -213,7 +242,7 @@ class Flow:
             return [(i, ()) for i in ids if self.above(i, ids) is None]
         if key in self.boards:                  # 沒有電表的盤：底下最近的電表加起來
             return [(i, ()) for i in ids if self._passes(i, key, ids)]
-        want = {i for i in self.sets.get(key, ()) if i in ids}
+        want = self.inside(key) & ids.keys()
 
         def less(i):
             for k in kids.get(i, ()):

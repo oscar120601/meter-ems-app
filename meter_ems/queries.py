@@ -9,7 +9,7 @@ from collections import OrderedDict
 from .config import Site
 from .quantities import QUANTITIES
 from .store import B15, Store
-from .tree import Flow, add_up, net
+from .tree import Flow, add_up, cross, net
 
 STALE_S = 900
 CACHE = 256                          # 最多記住幾份算好的結果
@@ -63,7 +63,17 @@ class Queries:
         """這個合計怎麼加減：[(加這顆, (減這幾顆))]。quantity 空白是算用電量，有度數或功率的電表都用。"""
         if key == "total":
             return [(c.id, ()) for c in (self.total_circuits if quantity in (None, "energy_kwh") else self.power_circuits)]
-        return self.flow.pieces(key, quantity) if key in self.flow.sets or key in self.flow.boards else [(key, ())]
+        return self.flow.pieces(key, quantity) if self.flow.has(key) else [(key, ())]
+
+    def is_group(self, key: str) -> bool:
+        """是合計，不是單一個迴路。包含「分類@位置」。"""
+        return key in self.groups or self.flow.both(key) is not None
+
+    def at(self, key: str, place: str) -> str:
+        """整頁位置：總用電換成那個位置，分類換成那個位置裡的分類，其他的不變。"""
+        if not place:
+            return key
+        return place if key == "total" else cross(key, place) if key.startswith("cat.") and key in self.groups else key
 
     def members(self, key: str, quantity: str | None) -> list[str]:
         """這個合計會讀到哪些迴路，包含要扣掉的。"""
@@ -73,6 +83,55 @@ class Queries:
         """{迴路: 1 或 -1}，給「缺任何一個就不算」的地方用。"""
         ps = self.pieces(key)
         return {i: 1 for i, _ in ps} | {m: -1 for _, minus in ps for m in minus}
+
+    def demand_pieces(self, key: str) -> list[tuple[str, tuple[str, ...]]]:
+        """算 15 分鐘需量要讀的功率點位：[(加這顆, (減這幾顆))]。沒有有效功率時回傳空清單。"""
+        if key == "total":
+            return [(c.id, ()) for c in self.power_circuits if "power_kw" in c.points]
+        if self.is_group(key):
+            return self.pieces(key, "power_kw")
+        c = self.by.get(key)
+        return [(key, ())] if c is not None and "power_kw" in c.points else []
+
+    def demand_month(self, key: str, m0: int, m1: int, now: int | None = None) -> tuple[dict[int, float], list[int]]:
+        """一個曆月內每 15 分鐘的有效需量（電費頁與負荷持續曲線共用這一份規則）。
+
+        - 整格都在 [m0, min(m1, now_b15)) 內且已結束。
+        - 合計照 pieces 加減，缺任何一個迴路、或讀值不到該月平常一半的那一格不算。
+        - 負值當 0；沒有 15 分鐘資料不拿較粗的平均代替。
+        - 結束的月份暫存一天；修正數值、登記換表、改虛擬點位會呼叫 clear() 清掉重算。
+        回傳 ({時間: 需量 kW}, 所有至少有一個迴路有資料的 15 分鐘時間清單)。
+        """
+        now_b15 = (int(time.time()) if now is None else int(now)) // B15 * B15
+        end = min(m1, now_b15)
+        if end <= m0:
+            return {}, []
+
+        def compute() -> tuple[dict[int, float], list[int]]:
+            ps = self.demand_pieces(key)
+            if not ps:
+                return {}, []
+            if len(ps) == 1 and not ps[0][1] and (c := self.by.get(ps[0][0])) and c.role == "virtual":
+                pid = f"{c.id}:power_kw"
+                s = self.store.series([pid], m0, end, B15, self.off).get(pid, {})
+                thin = self.store.thin([pid], m0, end)
+                full = {t: max(0.0, v[0]) for t, v in sorted(s.items()) if m0 <= t < end and t not in thin}
+                return full, sorted(t for t in s if m0 <= t < end)
+            weights: dict[str, int] = {}
+            for plus, minus in ps:
+                weights[f"{plus}:power_kw"] = 1
+                for m in minus:
+                    weights[f"{m}:power_kw"] = -1
+            pids = list(weights)
+            total = self.store.net15(weights, m0, end)
+            thin = self.store.thin(pids, m0, end)
+            need = len(weights)
+            full = {t: max(0.0, v) for t, (v, k) in sorted(total.items()) if k >= need and t not in thin}
+            return full, sorted(total)
+
+        if m1 + 3600 < now_b15:
+            return self._cached(("demand-month", key, m0), 86400, compute)
+        return self._cached(("demand-month", key, m0, end), 60, compute)
 
     def sum_kwh(self, key: str, t0: int, t1: int) -> tuple[float | None, bool]:
         """(用電量, 是不是每一顆電表都有資料)"""
@@ -85,6 +144,8 @@ class Queries:
             return "總用電"
         if key in self.flow.boards:
             return self.flow.boards[key].name
+        if two := self.flow.both(key):
+            return f"{two[1].split('.', 1)[1]} {two[0][4:]}合計"
         return key.split(".", 1)[1] + "合計" if key in self.groups else self.by[key].name if key in self.by else key
 
     def day0(self, t: float) -> int:
@@ -159,14 +220,14 @@ class Queries:
             grain = self.store.grain_at([f"{c}:{q}" for k in keys for c0, q in [k.rsplit(":", 1)] for c in self.members(c0, q)], t0, t1)
             if up(grain) > bucket:
                 bucket, why = up(grain), "old" if want else ""
-        out, single = [], [k for k in keys if k.rsplit(":", 1)[0] not in self.groups]
+        out, single = [], [k for k in keys if not self.is_group(k.rsplit(":", 1)[0])]
         data = self.reduced(single, t0, t1, bucket, agg)
         for k in keys:
             cid, q = k.rsplit(":", 1)
-            if cid in self.groups:
+            if self.is_group(cid):
                 s, cover, step = self.group_reduced(self.pieces(cid, q), q, t0, t1, bucket, max(60, every[k] * 2), agg)
                 pts = [[t, *s[t]] for t in sorted(s)]
-                name = "總用電" if cid == "total" else self.flow.boards[cid].name if cid in self.flow.boards else cid.split(".", 1)[1]
+                name = "總用電" if cid == "total" else self.flow.boards[cid].name if cid in self.flow.boards else self.key_name(cid) if self.flow.both(cid) else cid.split(".", 1)[1]
                 out.append({"key": k, "name": name, "quantity": q, "points": pts, "partial": any(v < .999 for v in cover.values()), "step": step})
             elif cid in names and q in QUANTITIES:
                 pts = [[t, *data[k][t]] for t in sorted(data[k])]
@@ -268,8 +329,22 @@ class Queries:
                 out[p] = {"v": v, "t": min(out[x]["t"] for x in f.pids), "stale": any(out[x]["stale"] for x in f.pids)}
         return out
 
-    def overview(self) -> dict:
-        return self._cached("overview", 5, self._overview)
+    def overview(self, place: str = "") -> dict:
+        r = self._cached("overview", 5, self._overview)
+        return r | self._cached(("overview", place), 5, lambda: self._at(place, r)) if place else r
+
+    def _at(self, place: str, whole: dict) -> dict:
+        """整頁位置的功率、用電和碳排。需量、契約容量沒有拆到各位置，維持全館的。"""
+        now, live = time.time(), self.live()
+        d0, m0, t1 = self.day0(now), self.month0(now), int(now) + 1
+        fresh = {i: x["v"] for i in self.members(place, "power_kw") if (x := live.get(f"{i}:power_kw")) and not x["stale"]}
+        today, full = self.sum_kwh(place, d0, t1)
+        yday, same = self.sum_kwh(place, d0 - 86400, int(now) - 86400)
+        month = self._cached(("month", m0, place), 300, lambda: self.sum_kwh(place, m0, t1)[0])
+        cats = [f"cat.{n}" for n in self.categories]
+        return {"place": place, "power_kw": add_up(self.pieces(place, "power_kw"), fresh)[0], "power_have": len(fresh), "power_need": len(self.members(place, "power_kw")),
+                "today_kwh": today, "yesterday_kwh": yday if full and same else None, "month_kwh": month, "co2_t": None if month is None else month * whole["carbon_factor"] / 1000,
+                "sums": {cross(k, place): self.pieces(cross(k, place), "power_kw") for k in cats}, "used": [k for k in cats if self.flow.inside(cross(k, place))]}
 
     def _overview(self) -> dict:
         now = time.time()
@@ -279,7 +354,7 @@ class Queries:
         good = [x["v"] for x in cur if x and not x["stale"]]
         today = self.kwh(self.total_circuits, d0, int(now) + 1)
         yday = self.kwh(self.total_circuits, d0 - 86400, int(now) - 86400)
-        month = self._cached("month", 300, lambda: self.kwh(self.total_circuits, m0, int(now) + 1))
+        month = self._cached(("month", m0), 300, lambda: self.kwh(self.total_circuits, m0, int(now) + 1))
         power = self.members("total", "power_kw")
         ps = self.pieces("total", "power_kw")
         q15, cover = self.group_series(ps, "power_kw", d0, int(now) + 1, B15)
@@ -288,11 +363,12 @@ class Queries:
         same = self.kwh(self.flow.counted, d0, int(now) + 1)
         cats = [{"name": n, "kwh": add_up(self.pieces(f"cat.{n}"), same)[0] or 0} for n in self.categories]
         t_kwh, y_kwh, m_kwh = sum(today.values()), sum(yday.values()), sum(month.values())
-        ck = self.site.contract_kw
+        terms = self.site.at(now)
+        ck = terms.contract_kw
         return {
             "now": now, "power_kw": sum(good) if good else None, "power_have": len(good), "power_need": len(cur),
-            "today_kwh": t_kwh, "yesterday_kwh": y_kwh or None, "month_kwh": m_kwh, "co2_t": m_kwh * self.site.carbon_factor / 1000,
-            "carbon_factor": self.site.carbon_factor, "demand_kw": demand, "contract_kw": ck,
+            "today_kwh": t_kwh, "yesterday_kwh": y_kwh or None, "month_kwh": m_kwh, "co2_t": m_kwh * terms.carbon_factor / 1000,
+            "carbon_factor": terms.carbon_factor, "demand_kw": demand, "contract_kw": ck,
             "demand_ratio": demand / ck if ck and demand is not None else None,
             "categories": sorted(cats, key=lambda x: -x["kwh"]), "day0": d0,
             "today_curve": sorted(q15.items()),

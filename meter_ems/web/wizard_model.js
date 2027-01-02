@@ -134,37 +134,55 @@ function wmTry(M) {
   const ask = `<div class="tools"><label>哪一條連線<select data-t="line">${wzOpt([...lines.map((l) => [l.name, l.name]), [WM_OTHER, '直接填 IP']], M.line)}</select></label>${M.line === WM_OTHER ? `<label>IP 位址<input data-t="host" value="${esc(M.host)}" placeholder="192.168.1.10" autocomplete="off"></label><label>連接埠<input data-t="port" type="number" min="1" max="65535" value="${esc(M.port ?? 502)}" style="width:104px"></label>` : ''}
   <label>站號<input data-t="unit" type="number" min="1" max="247" value="${esc(M.unit)}" style="width:80px"></label><button type="button" class="${R ? '' : 'main'}" data-a="wm-read" ${M.busy ? 'disabled' : ''}>${R ? '再讀一次' : '試讀'}</button></div>`;
   const head = '<h3>看著電表面板，選一樣的數字</h3><p class="muted">只會讀，不會寫入設備。這條線路正在收集時，會排在後面讀，不會互搶。</p>';
-  if (!R) return `<div class="wm-try">${head}${ask}</div>`;
-  if (!R.ok) return `<div class="wm-try">${head}${ask}<p class="bad-t">× ${esc(R.error)}</p></div>`;
+  const body = wmRes(M, on);
+  return `<div class="wm-try">${head}${ask}<div id="wm-res" style="display:contents" ${body ? '' : 'hidden'}>${body}</div></div>`;
+}
+function wmRes(M, on) {
+  const m = M.m, R = M.res;
+  if (!R) return '';
+  if (!R.ok) return `<p class="bad-t">× ${esc(R.error)}</p>`;
   const p = m.pts[R.at], cell = (k, o, x) => { const d = +k, now = m.checked && !d && (Object.keys(R.near[k]).length < 2 || o === (p.o || m.order)); return `<button type="button" data-a="wm-pick" data-d="${d}" data-o="${o}" aria-pressed="${!!now}"><span class="${x[1] ? '' : 'muted'}">${wmVal(p, x)}</span><span class="muted">${Object.keys(R.near[k]).length > 1 ? `順序 ${o}` : ''}${d ? `${Object.keys(R.near[k]).length > 1 ? '，' : ''}位址${d > 0 ? '加' : '減'} 1` : Object.keys(R.near[k]).length > 1 ? '' : '位址照上面寫的'}${x[1] ? '' : '，數字不合理'}</span><span class="wm-yes">${now ? '✓ 選了這個' : '這個才對'}</span></button>`; };
   const cells = (ks) => ks.filter((k) => R.near[k]).map((k) => Object.entries(R.near[k]).map(([o, x]) => cell(k, o, x)).join('')).join('');
   const main = Object.values(R.near['0'] || {}).some((x) => x[1]), side = cells(['-1', '1']);
-  return `<div class="wm-try">${head}${ask}${R.error ? `<p class="warn-t">！${esc(R.error)}。下面只有讀到的部分。</p>` : ''}
+  return `${R.error ? `<p class="warn-t">！${esc(R.error)}。下面只有讀到的部分。</p>` : ''}
   <div class="tools"><label>拿哪一個數字來核對<select data-t="at">${wzOpt(on.map((i) => [i, wmQ(m.pts[i])]), R.at)}</select></label></div>
   <p>${M.own ? '<b>只改這一點：</b>' : ''}面板上的「${esc(wmQ(p))}」現在是多少？選一樣的那一個。每家電表的數字排法不同，這裡把可能的都列出來。</p>
   ${R.near['0'] ? `<div class="wm-pick">${cells(['0'])}</div>` : '<p class="warn-t">！設備說沒有這個位址。看看下面差 1 的，或核對手冊的位址。</p>'}
   ${side ? `<details ${main ? '' : 'open'}><summary>都不一樣？看前後差 1 的位址</summary><div class="wm-pick">${side}</div></details>` : ''}
   ${!main && !side ? '<p class="warn-t">！都不合理的話，請核對資料型別、倍率和功能碼。</p>' : ''}
-  ${m.checked ? `<h3>其他的點也看一下</h3>${wmOthers(M)}` : ''}</div>`;
+  ${m.checked ? `<h3>其他的點也看一下</h3>${wmOthers(M)}` : ''}`;
 }
 function wmOthers(M) {
   const m = M.m, R = M.res;
   return `<ul class="wm-vals">${R.pts.map((x) => { const p = m.pts[x.i], v = x.v && (x.v[p.o || m.order] || x.v.ABCD), ok = v && v[1];
     return `<li><span class="${ok ? 'good' : 'warn-t'}" aria-hidden="true">${ok ? '✓' : '！'}</span><span>${esc(wmQ(p))}<br>${v ? wmVal(p, v) : `<span class="muted">${esc(x.why || '沒有讀到')}</span>`}${v && !v[1] ? '<br><span class="warn-t">不合理</span>' : ''}</span><button type="button" class="text" data-a="wm-one" data-i="${x.i}" aria-label="${esc(wmQ(p))} 不對，單獨選">不對，單獨選</button></li>`; }).join('')}</ul>`;
 }
+const wmConnKey = (M) => {
+  const live = (k, v) => { const x = document.querySelector(`#wm-try [data-t=${k}]`); return x ? x.value.trim() : String(v ?? '').trim(); };
+  return JSON.stringify([M.line, live('host', M.host), +(live('port', M.port ?? 502) || 502), live('unit', M.unit)]);
+};
+const wmPtsKey = (M) => JSON.stringify([M.m.style, M.m.fn, M.m.order, M.m.shift, M.m.pts.map(({q, a, u, t, s, fn, o, d}) => [q, a, u, t, s, fn, o, d])]);
 async function wmRead(at = null, own = false) {
   const M = WZ.mod; if (M.busy) return;
   const l = M.line === WM_OTHER ? {id: 'new', protocol: 'modbus-tcp', host: (M.host || '').trim(), port: +M.port || 502} : wmLines().find((x) => x.name === M.line)?.line;
   if (!l?.host) return wzSay(M.line === WM_OTHER ? '請先填 IP 位址' : `「${M.line}」還沒有填 IP，請先到「連線」填，或選「直接填 IP」`);
   if (!(+M.unit >= 1 && +M.unit <= 247)) { wzSay('請先填站號，1 到 247'); return $('[data-t=unit]')?.focus(); }
+  const conn = wmConnKey(M), pts = wmPtsKey(M), hadBtn = document.activeElement?.dataset?.a === 'wm-read';
   M.busy = true; wzSay('讀取中…', 'muted'); wmBusy(M);
+  const changed = () => wmConnKey(M) !== conn ? '連線或站號改了，請再按一次試讀' : wmPtsKey(M) !== pts ? '點位表改了，請再按一次試讀' : '';
   try {
     const r = await wzPost('model-read', {line: l, unit: +M.unit, model: M.m, at});
     if (WZ.mod !== M) return;
-    M.res = r; M.own = own; wzSay('');
-    if (r.ok) M.m.gap = r.gap;
-  } catch (e) { if (WZ.mod !== M) return; M.res = null; wzSay(e.message); }
+    const stale = changed();
+    if (stale) { M.res = null; wzSay(stale, 'warn-t'); }
+    else { M.res = r; M.own = own; wzSay(''); if (r.ok) M.m.gap = r.gap; }
+  } catch (e) {
+    if (WZ.mod !== M) return;
+    const stale = changed(); M.res = null;
+    wzSay(stale || e.message, stale ? 'warn-t' : 'bad-t');
+  }
   M.busy = false; wmPatch(M);
+  if (hadBtn && (!document.activeElement || document.activeElement === document.body)) document.querySelector('#wm-try [data-a=wm-read]')?.focus();
 }
 /** 忙的時候按鈕不能按 */
 const wmBusy = (M) => document.querySelectorAll('[data-a=wm-read],[data-a=wm-save],[data-a=wm-paste],[data-a=wm-pick],[data-a=wm-one]').forEach((b) => { b.disabled = !!M.busy; });
@@ -182,12 +200,20 @@ async function wmPick(d, o) {
 const wmToday = () => { const d = local(Date.now() / 1000); return `${d.getUTCFullYear()}-${p2(d.getUTCMonth() + 1)}-${p2(d.getUTCDate())}`; };
 
 // ---------------------------------------------------------------- 動作
-/** 只更新檢查結果和試讀，不動表格，打字才不會被打斷 */
+/** 只更新檢查結果和試讀，不動表格；不換掉「試讀」按鈕和輸入欄，按第一下就會有反應 */
 function wmPatch(M) {
   if (WZ.mod !== M) return;
-  const t = $('#wm-try'), s = $('#wm-state'), el = document.activeElement, k = t?.contains(el) ? el.dataset.t || el.dataset.a : '', x = k && [el.dataset.d, el.dataset.o, el.dataset.i];
-  if (t) t.innerHTML = wmTry(M);
-  if (k) [...document.querySelectorAll('#wm-try [data-t],#wm-try [data-a]')].find((b) => (b.dataset.t || b.dataset.a) === k && (k !== 'wm-pick' && k !== 'wm-one' || [b.dataset.d, b.dataset.o, b.dataset.i].join() === x.join()))?.focus();
+  const t = $('#wm-try'), s = $('#wm-state'), on = M.m.pts.map((p, i) => i).filter((i) => M.m.pts[i].q);
+  if (t) {
+    const res = t.querySelector?.('#wm-res'), same = on.length && res && !!t.querySelector('[data-t=host]') === (M.line === WM_OTHER);
+    const box = same ? res : t, el = document.activeElement, k = box.contains?.(el) ? el.dataset.t || el.dataset.a : '', x = k && [el.dataset.d, el.dataset.o, el.dataset.i];
+    if (same) {
+      const body = wmRes(M, on); res.innerHTML = body; res.hidden = !body;
+      const rb = t.querySelector('[data-a=wm-read]');
+      if (rb) { rb.className = M.res ? '' : 'main'; rb.textContent = M.res ? '再讀一次' : '試讀'; }
+    } else t.innerHTML = wmTry(M);
+    if (k) [...box.querySelectorAll('[data-t],[data-a]')].find((b) => (b.dataset.t || b.dataset.a) === k && (k !== 'wm-pick' && k !== 'wm-one' || [b.dataset.d, b.dataset.o, b.dataset.i].join() === x.join()))?.focus();
+  }
   if (s) s.innerHTML = wmState(M);
   const n = wmCount(M); document.querySelectorAll('[data-wn]').forEach((b) => { b.textContent = n[b.dataset.wn]; });
   wmShowMsg(M); wmBusy(M);

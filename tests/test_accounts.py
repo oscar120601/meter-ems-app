@@ -64,7 +64,7 @@ def test_everything_needs_login(app):
 
 
 # 業主帳號看得到的，逐項手寫；新增 API 時要想清楚該不該給業主，再加進來
-LOOK = {f"/api/{x}" for x in ("site", "overview", "live", "series", "idle", "heat", "compare", "cost", "cost/month", "chiller", "export", "tree", "events", "monthly", "dashboards", "dashboards/image/{name}",
+LOOK = {f"/api/{x}" for x in ("site", "overview", "live", "series", "idle", "heat", "duration", "compare", "cost", "cost/month", "chiller", "export", "tree", "events", "monthly", "dashboards", "dashboards/image/{name}",
                               "share", "period", "usage", "demand", "report/idle", "report/compare", "report/cost", "report/chiller", "report/tree", "report/monthly")}
 
 
@@ -76,7 +76,7 @@ def test_roles(app):
     for m, p in paths(app):
         if p in A.PUBLIC or p == "/api/password":
             continue
-        for c, ok in ((owner, m == "GET" and p in LOOK or (m, p) == ("POST", "/api/table.xlsx")), (eng, not p.startswith(("/api/users", "/api/wizard/", "/api/rename"))), (boss, True)):
+        for c, ok in ((owner, m == "GET" and p in LOOK or (m, p) == ("POST", "/api/table.xlsx")), (eng, not p.startswith(("/api/users", "/api/wizard/", "/api/config/", "/api/bring/", "/api/rename"))), (boss, p not in ("/api/bring/status", "/api/bring/cancel", "/api/bring/near"))):      # 帶入舊資料：管理者也要在主機上操作。其他幾個沒附內容會先回 422，見 test_bring.py
             assert (c.request(m, p).status_code != 403) == ok, (m, p)
     assert "problems" not in owner.get("/api/overview").json() and "problems" in eng.get("/api/overview").json()
 

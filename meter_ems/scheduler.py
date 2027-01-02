@@ -406,6 +406,19 @@ class LineWorker(threading.Thread):
                         "unsupported": len(h.unsupported)})
         return out
 
+    def unsupported_points(self) -> set[str]:
+        """目前被設備拒絕或找不到的點位 pid 集合（只讀記憶體，不碰設備）。"""
+        out: set[str] = set()
+        for d in self.devices:
+            bad = self.health[d.id].unsupported.copy()
+            if not bad:
+                continue
+            for c in d.circuits:
+                for q, p in c.points.items():
+                    if any(r in bad for r in p.regs):
+                        out.add(f"{c.id}:{q}")
+        return out
+
 
 def worker_class(protocol: str):
     """用到才載入，沒有 BACnet 的案場不必載入 BACnet 函式庫。"""

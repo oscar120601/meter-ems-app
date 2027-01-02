@@ -54,8 +54,14 @@ class MonthlyMail:
         with self.store.lock:
             db = self.store.db
             if not self.active:
-                db.execute("delete from meta where k='monthly_mail_since'")
+                db.execute("delete from meta where k in ('monthly_mail_since', 'monthly_mail_when')")
             else:
+                # 改了寄送日或時間就重新算起，不然改早一點，重新啟動後會馬上寄給業主。舊版沒有記，第一次只記下來
+                when = f"{self.cfg.day} {self.cfg.hour}"
+                was = db.execute("select v from meta where k='monthly_mail_when'").fetchone()
+                if was and was[0] != when:
+                    db.execute("delete from meta where k='monthly_mail_since'")
+                db.execute("insert or replace into meta(k, v) values('monthly_mail_when', ?)", (when,))
                 db.execute("insert or ignore into meta(k, v) values('monthly_mail_since', ?)", (str(int(self.clock())),))
             r = db.execute("select v from meta where k='monthly_mail_since'").fetchone()
             db.commit()
@@ -85,6 +91,9 @@ class MonthlyMail:
             return last, due.timestamp()
         y, m = map(int, self.monthly._shift(f"{d:%Y-%m}", 1).split("-"))
         return f"{d:%Y-%m}", self._due(y, m).timestamp()
+
+    def last_month(self, now: float) -> str:
+        return self.monthly._shift(f"{datetime.fromtimestamp(now, self.monthly.tz):%Y-%m}", -1)
 
     def sent(self, month: str) -> bool:
         return any(x["month"] == month for x in self.log())

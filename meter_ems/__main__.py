@@ -99,13 +99,22 @@ def user(a) -> int:
     try:
         if a.action == "list":
             for u in acc.users():
-                print(f"{u['created']:<18}{u['role_name']}　{u['name']}")
+                st = u["status_name"] + (f"，至 {u['until']}" if u.get("until") else "")
+                print(f"{u['created']:<18}{u['role_name']}　{u['name']}（{st}）")
             return 0
         if not name:
             raise ValueError("請寫帳號名稱，例如 user add oscar")
         if a.action == "remove":
             acc.remove(name)
             print(f"已刪除「{name}」，立即生效。")
+            return 0
+        if a.action == "disable":
+            acc.disable(name)
+            print(f"已停用「{name}」，原本的登入立即失效。")
+            return 0
+        if a.action == "enable":
+            acc.enable(name)
+            print(f"已啟用「{name}」，請重新登入。")
             return 0
         pw = os.environ.get(a.password_env, "") if a.password_env else getpass.getpass("密碼（輸入時不會顯示）：")
         if not a.password_env and getpass.getpass("再輸入一次：") != pw:
@@ -235,7 +244,7 @@ def serve(site, store, args) -> bool:
         try:
             srv.run()
         except SystemExit:
-            raise ConfigError(f"連接埠 {args.port} 打不開，可能已經有別的程式在用。請關掉它，或用 --port 換一個") from None
+            raise ConfigError(f"連接埠 {args.port} 打不開，可能已經有別的程式在用。如果舊版的電表 EMS 還開著，請先關掉舊版；不是的話，請關掉那個程式，或用 --port 換一個") from None
     except KeyboardInterrupt:
         pass
     finally:
@@ -271,14 +280,14 @@ def demo(site, a) -> bool:
 
 def alert_test(site) -> int:
     """每個通知管道各送一則測試訊息。"""
+    from .notice_settings import hello
     from .notify import SendError
     if not site.alerts.channels:
         raise ConfigError("設定檔的 alerts 還沒有寫 email 或 line")
     ok = True
     for ch in site.alerts.channels:
         try:
-            one = lambda s: " ".join(str(s or "").splitlines()).strip()
-            ch.send(f"[{one(site.title)}] {one(site.name)}：測試通知", "收到這則訊息，表示告警通知設定正確。", f"test-{time.time()}")
+            ch.send(*hello(site), f"test-{time.time()}")
             print(f"✓ {ch.name}：已送出，請確認 {len(ch.to)} 個對象都有收到")
         except SendError as e:
             ok = False
@@ -396,8 +405,8 @@ def cli(argv) -> int:
     p.add_argument("action", choices=["add", "list", "remove"])
     p.add_argument("name", nargs="?", default="", help="金鑰名稱，例如 PowerBI")
     p.add_argument("--data", default=str(ROOT / "data"), help="放資料庫的資料夾")
-    p = sub.add_parser("user", help="登入帳號：建立、列出、改密碼、刪除")
-    p.add_argument("action", choices=["add", "list", "password", "remove"])
+    p = sub.add_parser("user", help="登入帳號：建立、列出、改密碼、刪除、停用、啟用")
+    p.add_argument("action", choices=["add", "list", "password", "remove", "disable", "enable"])
     p.add_argument("name", nargs="?", default="", help="帳號名稱")
     p.add_argument("--role", choices=["admin", "engineer", "viewer"], help="admin 管理者、engineer 工程人員、viewer 檢視者")
     p.add_argument("--password-env", default="", help="放密碼的環境變數名稱，沒寫就會詢問")

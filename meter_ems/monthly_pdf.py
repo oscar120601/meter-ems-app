@@ -222,8 +222,12 @@ class Page:
                 self.c.setFillColor(SOFT)
                 self.c.roundRect(x, self.y - h, w, h, 5, stroke=0, fill=1)
                 self.text(x + 11, self.y - 17, name, 9, MUTED)
-                self.text(x + 11, self.y - 41, v, 20, WARN if warn else INK, BOLD)
-                self.text(x + 15 + width(v, 20, BOLD), self.y - 41, unit, 9.5, MUTED)
+                sz = 20
+                while sz > 12 and width(v, sz, BOLD) + (4 + width(unit, 9.5) if unit else 0) > w - 22:
+                    sz -= 1
+                self.text(x + 11, self.y - 41, v, sz, WARN if warn else INK, BOLD)
+                if unit:
+                    self.text(x + 15 + width(v, sz, BOLD), self.y - 41, unit, 9.5, MUTED)
                 self.text(x + 11, self.y - 58, fit(sub, 8.5, w - 18), 8.5, MUTED)
             self.y -= h + 10
 
@@ -250,10 +254,28 @@ def render(site, r, made: datetime) -> bytes:
         tiles.append(("最高需量", f"{d['kw']:,.0f}", "kW", f"{p.at(d['at']):%m/%d %H:%M}" + (f"，契約容量的 {d['ratio']:.0%}" if d["ratio"] else ""), bool(d["over_count"])))
     if cost:
         tiles.append(("電費試算", f"{cost['total']:,.0f}", "元", f"平均每度 {cost['per_kwh']:.2f} 元，以台電帳單為準" if cost["per_kwh"] else "以台電帳單為準", False))
+    eui = r.get("eui")
+    if eui:
+        area = f"{eui['floor_m2']:,.0f}" if eui["floor_m2"] == int(eui["floor_m2"]) else f"{eui['floor_m2']:,.2f}"
+        if eui["note"] == "missing":
+            sub = f"缺 {'、'.join(eui['missing'][:2])}{' 等' if len(eui['missing']) > 2 else ''}資料"
+        elif eui["note"] == "partial":
+            sub = f"面積 {area} m²，到目前為止"
+        elif eui["note"] == "from_day":
+            sub = f"面積 {area} m²，從 {eui['start_day']} 日開始"
+        else:
+            sub = f"面積 {area} m²"
+        tiles.append(("每平方公尺用電", "—" if eui["month"] is None else f"{eui['month']:,.2f}", "" if eui["month"] is None else "kWh/m²", sub, eui["note"] == "missing"))
     tiles.append(("碳排放量", f"{r['co2_kg'] / 1000:,.2f}", "公噸", f"每度 {r['carbon_factor']:g} 公斤 CO2e", False))
     rate = qa["rate"]
     tiles.append(("資料完整率", "—" if rate is None else percent(rate), "", f"{qa['circuits']} 個電表平均，見最後一節", rate is not None and rate < .95))
     p.tiles(tiles)
+    if eui:
+        area = f"{eui['floor_m2']:,.0f}" if eui["floor_m2"] == int(eui["floor_m2"]) else f"{eui['floor_m2']:,.2f}"
+        if eui["rolling12"] is not None:
+            p.para(f"最近 12 個月每平方公尺用電：{eui['rolling12']:,.2f} kWh/m²（{eui['from_ym']}–{eui['to_ym']}，面積 {area} m²）", 9.5, INK)
+        else:
+            p.para(f"最近 12 個月每平方公尺用電：要連續 12 個月資料完整才能計算，目前有 {eui['complete_months']} 個月", 9.5, MUTED)
 
     p.head("本月重點", keep=60)
     for x in r["points"]:

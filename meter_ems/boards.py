@@ -6,6 +6,7 @@ import json
 import math
 import os
 import re
+import secrets
 import threading
 import time
 from datetime import date
@@ -14,12 +15,13 @@ from typing import Annotated
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import FileResponse
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, ValidationInfo, field_validator
 
 from .files import write_text
 from .quantities import ELECTRIC, QUANTITIES
 from .store import B15
 from .tree import add_up, net
+from .units import choices
 
 FILE, IMAGES = "dashboards.json", "images"
 MAX_BOARDS, MAX_WIDGETS, MAX_OPTS, MAX_IMAGE, MAX_IMAGES = 60, 40, 20_000, 5_000_000, 100
@@ -30,6 +32,9 @@ HEX = re.compile(r"#[0-9a-fA-F]{6}")
 PERIODS = ("today", "yesterday", "7d", "30d", "month", "last_month")
 PERIOD = rf"^({'|'.join(PERIODS)})$"
 MAX_DAYS = 366
+MAX_PLACE = 300
+ELECTRICITY = "electric"                                 # 能源種類，現在只有電；27-1 會再加水、氣、冷量
+GONE = "找不到這個位置，請重新選"
 
 
 class Widget(BaseModel):
@@ -44,8 +49,10 @@ class Widget(BaseModel):
 
     @field_validator("opts")
     @classmethod
-    def _clean(cls, o: dict) -> dict:
+    def _clean(cls, o: dict, info: ValidationInfo) -> dict:
         """顏色和上下限會直接放進網頁，格式不對的不收。"""
+        if info.data.get("type") == "mixed":
+            cls._mixed(o)
         for x in (o, *(p for p in o.get("points") or [] if isinstance(p, dict))):
             for k in ("warn", "bad", "low"):
                 if k in x and (isinstance(x[k], bool) or not isinstance(x[k], (int, float)) or not math.isfinite(x[k])):
@@ -63,6 +70,25 @@ class Widget(BaseModel):
             o["colors"] = [c for c in o["colors"] if isinstance(c, str) and HEX.fullmatch(c)][:6] if isinstance(o["colors"], list) else []
         return o
 
+    @staticmethod
+    def _mixed(o: dict) -> None:
+        """綜合圖的圖例名稱、顯示單位、資料點。不對的拿掉，圖照樣存得起來。"""
+        if not isinstance(o.get("dots", False), bool):
+            del o["dots"]
+        for p in o.get("points") or []:
+            if not isinstance(p, dict):
+                continue
+            if "name" in p:
+                name = " ".join(p["name"].split()) if isinstance(p["name"], str) else ""
+                if 0 < len(name) <= 40:
+                    p["name"] = name
+                else:
+                    del p["name"]
+            if "unit" in p:
+                q = QUANTITIES.get(str(p.get("key", "")).rsplit(":", 1)[-1])
+                if not q or q.states or p["unit"] not in [u[0] for u in choices(q.dim)[1:]]:       # 標準單位不用存
+                    del p["unit"]
+
 
 class Board(BaseModel):
     id: str = Field(pattern=ID)
@@ -73,6 +99,7 @@ class Board(BaseModel):
     palette: str = Field("delta", pattern=r"^[a-z]{1,20}$")
     colors: list[Annotated[str, Field(pattern=r"^#[0-9a-fA-F]{6}$")]] = Field([], max_length=6)      # palette 是 custom 時用這幾色
     span: str = Field("", max_length=30)                 # 整頁時間：空白是各小部件自己的時間，其他是 PERIODS 或「2026-12-10~2026-12-16」
+    place: str = Field("", max_length=MAX_PLACE)         # 整頁位置：空白是全館，其他是空間或設備某一層的合計代號，例如「loc.A 棟/2F」
     rev: int = 0
     widgets: list[Widget] = Field([], max_length=MAX_WIDGETS)
 
@@ -80,6 +107,10 @@ class Board(BaseModel):
 class Ref(BaseModel):
     id: str
     rev: int
+
+
+class TrashRef(BaseModel):
+    id: int
 
 
 class Order(BaseModel):
@@ -127,9 +158,18 @@ def check_span(span: str, today: int, off: int) -> None:
     check_window(at(a), at(b) + DAY, today)
 
 
+def check_place(q, place: str, energy: str = ELECTRICITY) -> str:
+    """整頁位置要存在。找不到就說明，不能默默換成全館。"""
+    if energy != ELECTRICITY:
+        raise HTTPException(400, "這種能源還不能看合計，目前只有電")
+    if place and not q.flow.is_spot(place):
+        raise HTTPException(400, GONE)
+    return place
+
+
 class Boards:
-    def __init__(self, folder: str | Path, site):
-        self.path, self.images, self.site = Path(folder) / FILE, Path(folder) / IMAGES, site
+    def __init__(self, folder: str | Path, site, is_spot=lambda key: True, trash=None):
+        self.path, self.images, self.site, self.is_spot, self.trash = Path(folder) / FILE, Path(folder) / IMAGES, site, is_spot, trash
         self.lock = threading.Lock()
 
     def load(self) -> list[dict]:
@@ -162,6 +202,8 @@ class Boards:
             i = self._find(bs, b.id, b.rev)
             if i is None and b.rev:
                 raise HTTPException(409, "這個儀表板已經被刪除")
+            if b.place and not self.is_spot(b.place) and all(x.get("place") != b.place for x in bs):
+                raise HTTPException(400, GONE)           # 原本就存著、後來不見的位置放行，才不會連別的修改也存不了
             if i is None and len(bs) >= MAX_BOARDS:
                 raise HTTPException(400, f"最多 {MAX_BOARDS} 個儀表板")
             d = b.model_dump() | {"rev": b.rev + 1, "name": b.name.strip() or "未命名", "category": b.category.strip()}
@@ -173,23 +215,55 @@ class Boards:
         return d
 
     def swap(self, fn) -> None:
-        """空間或設備改了名字：小部件用到的合計代號一起換。版本號加一，正在編輯的人才不會又存回舊代號。"""
+        """空間或設備改了名字：整頁位置和小部件用到的合計代號一起換。版本號加一，正在編輯的人才不會又存回舊代號。"""
         with self.lock:
             bs, hit = self.load(), False
             for b in bs:
                 new = [w | {"opts": fn(w["opts"])} for w in b["widgets"]]
-                if new != b["widgets"]:
-                    b["widgets"], b["rev"], hit = new, b["rev"] + 1, True
+                at = fn(b.get("place", ""))
+                if new != b["widgets"] or at != b.get("place", ""):
+                    b["widgets"], b["place"], b["rev"], hit = new, at, b["rev"] + 1, True
             if hit:
                 self._write(bs)
+            if self.trash is not None:
+                self.trash.swap_boards(fn)
 
-    def remove(self, id: str, rev: int) -> None:
+    def remove(self, id: str, rev: int, who: str = "") -> None:
         with self.lock:
             bs = self.load()
             i = self._find(bs, id, rev)
             if i is not None:
+                if self.trash is not None:
+                    try:
+                        self.trash.put("board", bs[i]["id"], bs[i]["name"], bs[i], who)
+                    except ValueError as e:
+                        raise HTTPException(500, str(e)) from None
                 del bs[i]
                 self._write(bs)
+
+    def restore(self, trash_id: int) -> dict:
+        if self.trash is None:
+            raise HTTPException(404, "找不到回收桶")
+        with self.lock:
+            row = self.trash.get(trash_id, "board")
+            if row is None:
+                raise HTTPException(404, "回收桶裡找不到這個儀表板，可能已經還原或過期")
+            bs = self.load()
+            if len(bs) >= MAX_BOARDS:
+                raise HTTPException(400, f"最多 {MAX_BOARDS} 個儀表板，請先刪除一個再還原")
+            b = Board(**row["payload"]).model_dump()
+            used = {x["id"] for x in bs}
+            if b["id"] in used:
+                nid = "b" + secrets.token_hex(4)
+                while nid in used:
+                    nid = "b" + secrets.token_hex(4)
+                b["id"], b["rev"] = nid, 1
+            else:
+                b["rev"] = b.get("rev", 0) + 1
+            bs.append(b)
+            self._write(bs)
+            self.trash.pop(trash_id)
+            return b
 
     def order(self, ids: list[str]) -> None:
         with self.lock:
@@ -234,18 +308,22 @@ class Figures:
         d = {"today": DAY, "yesterday": DAY, "7d": 7 * DAY, "30d": 30 * DAY}[period]
         return t0, t1, t0 - d, t1 - d
 
-    def share(self, period: str, window: tuple[int, int] | None = None) -> dict:
-        """各分路在期間內的用電量。window 是自訂起訖，有給就不看 period。"""
+    def share(self, period: str, window: tuple[int, int] | None = None, place: str = "") -> dict:
+        """各分路在期間內的用電量。window 是自訂起訖，有給就不看 period。place 有給就只列那個位置的。"""
         def fn():
             t0, t1 = window or self.span(period)
             f = self.q.flow
             cs, units = f.counted, f.units()               # 每顆扣掉下層，逐一列出來加總才不會重複
+            if place:
+                mine = f.inside(place)
+                units = [u for u in units if u.c.id in mine]
+                cs = [f.by[i] for i in dict.fromkeys(x for u in units for x in (u.c.id, *u.minus))]
             got = self.q.kwh(cs, t0, t1)
             val = {u.c.id: add_up([u.piece], got)[0] for u in units}
-            mains = [c for c in self.q.total_circuits if c.role == "main"]
+            mains = [c for c in self.q.total_circuits if c.role == "main" and not place]      # 一個位置沒有總表可以比
             return {"from": t0, "to": t1, "first": self.first(cs, t0, t1), "missing": sum(v is None for v in val.values()), "total_kwh": sum(self.q.kwh(mains, t0, t1).values()) if mains else None,
                     "rows": sorted(({"id": u.c.id, "name": u.name, "category": u.c.category, "area": f.area(u.c), "kwh": val[u.c.id]} for u in units if val[u.c.id] is not None), key=lambda x: -x["kwh"])}
-        return self.q._cached(("share", window or period), 60, fn)
+        return self.q._cached(("share", window or period, place), 60, fn)
 
     def first(self, circuits, t0: int, t1: int) -> int | None:
         """期間內最早的一筆資料，用來說明選的期間比資料早。"""
@@ -270,8 +348,8 @@ class Figures:
             return {"from": t0, "now_kwh": self.q.sum_kwh(key, t0, now + 1)[0], "prev_kwh": whole(p0, min(p0 + now - t0, p_end)), "prev_full_kwh": whole(p0, p_end)}
         return self.q._cached(("cmp", key, period), 60, fn)
 
-    def usage(self, keys: list[str], bucket: str, n: int, quantity: str = "energy_kwh", period: str = "", window: tuple[int, int] | None = None) -> dict:
-        """每小時、每天或每月的用電量。沒有給期間就從現在往回數 n 格，最後一格是還沒結束的這一期。"""
+    def usage(self, keys: list[str], bucket: str, n: int, quantity: str = "energy_kwh", period: str = "", window: tuple[int, int] | None = None, place: str = "") -> dict:
+        """每小時、每天或每月的用電量。place 是整頁位置，回傳的代號還是問的那一個。沒有給期間就從現在往回數 n 格，最後一格是還沒結束的這一期。"""
         def fn():
             now = int(time.time())
             q = self.q
@@ -291,7 +369,8 @@ class Figures:
             step = {"15min": B15, "hour": 3600}.get(bucket, DAY)
             out = []
             for k in keys:
-                ps, one = q.pieces(k, None if k == "total" or quantity == "energy_kwh" else quantity), {}
+                real = q.at(k, place)
+                ps, one = q.pieces(real, None if real == "total" or quantity == "energy_kwh" else quantity), {}
                 cs = [self.an.by[i] for i in dict.fromkeys(x for i, minus in ps for x in (i, *minus))]
                 met = [f"{c.id}:{quantity}" for c in cs if quantity in c.points]
                 for p, d in q.store.energy_buckets(met, t0, end, step, q.off).items():
@@ -309,7 +388,7 @@ class Figures:
                         sums[t] = sums.get(t, 0.0) + v
                 out.append({"key": k, "points": sorted(sums.items())})
             return {"from": t0, "to": end, "now": now, "open": at(now), "series": out}
-        return self.q._cached(("usage", tuple(keys), bucket, None if window or period else n, quantity, window or period), 60, fn)
+        return self.q._cached(("usage", tuple(keys), bucket, None if window or period else n, quantity, window or period, place), 60, fn)
 
 
 def make_router(boards: Boards, fig: Figures, alerts, ex, send, chunks, write_xlsx) -> APIRouter:
@@ -317,7 +396,7 @@ def make_router(boards: Boards, fig: Figures, alerts, ex, send, chunks, write_xl
 
     def known(keys: list[str]) -> list[str]:
         keys = list(dict.fromkeys(keys))
-        if not 0 < len(keys) <= 12 or any(k not in fig.q.groups and k not in fig.q.by for k in keys):
+        if not 0 < len(keys) <= 12 or any(not fig.q.is_group(k) and k not in fig.q.by for k in keys):
             raise HTTPException(400, "找不到這個迴路，或一次超過 12 個")
         return keys
 
@@ -343,9 +422,19 @@ def make_router(boards: Boards, fig: Figures, alerts, ex, send, chunks, write_xl
         return boards.save(b)
 
     @r.post("/dashboards/remove")
-    def remove(b: Ref):
-        boards.remove(b.id, b.rev)
+    def remove(b: Ref, request: Request):
+        u = getattr(request.state, "user", None)
+        boards.remove(b.id, b.rev, u["name"] if u else "")
         return {"ok": True}
+
+    @r.get("/dashboards/trash")
+    def list_trash():
+        from .trash import KEEP_DAYS, KEEP_MAX
+        return {"items": boards.trash.list("board") if boards.trash else [], "keep_days": KEEP_DAYS, "keep_max": KEEP_MAX}
+
+    @r.post("/dashboards/restore")
+    def restore(b: TrashRef):
+        return boards.restore(b.id)
 
     @r.post("/dashboards/order")
     def order(b: Order):
@@ -368,8 +457,9 @@ def make_router(boards: Boards, fig: Figures, alerts, ex, send, chunks, write_xl
         return FileResponse(boards.images / name, headers={"Cache-Control": "private, max-age=31536000, immutable", "X-Content-Type-Options": "nosniff"})
 
     @r.get("/share")
-    def share(period: str = Query("today", pattern=PERIOD), start: str | None = Query(None, alias="from"), end: str | None = Query(None, alias="to")):
-        return fig.share(period, window(start, end))
+    def share(period: str = Query("today", pattern=PERIOD), start: str | None = Query(None, alias="from"), end: str | None = Query(None, alias="to"),
+              place: str = Query("", max_length=MAX_PLACE), energy: str = ELECTRICITY):
+        return fig.share(period, window(start, end), check_place(fig.q, place, energy))
 
     @r.get("/period")
     def period(key: str = "total", period: str = Query("today", pattern=r"^(today|week|month)$")):
@@ -377,7 +467,9 @@ def make_router(boards: Boards, fig: Figures, alerts, ex, send, chunks, write_xl
 
     @r.get("/usage")
     def usage(key: list[str] = Query(...), bucket: str = Query("day", pattern=r"^(15min|hour|day|month)$"), n: int = Query(14, ge=1, le=400), reverse: bool = False, quantity: str = "",
-              period: str = Query("", pattern=PERIOD[:-2] + "|)$"), start: str | None = Query(None, alias="from"), end: str | None = Query(None, alias="to")):
+              period: str = Query("", pattern=PERIOD[:-2] + "|)$"), start: str | None = Query(None, alias="from"), end: str | None = Query(None, alias="to"),
+              place: str = Query("", max_length=MAX_PLACE), energy: str = ELECTRICITY):
+        check_place(fig.q, place, energy)
         if n > {"month": 36, "day": 400, "hour": 400, "15min": 400}[bucket]:
             raise HTTPException(400, "期間太長")
         w = window(start, end)
@@ -389,7 +481,7 @@ def make_router(boards: Boards, fig: Figures, alerts, ex, send, chunks, write_xl
             raise HTTPException(400, "這個量測項目沒有用量，請選累積值，例如 water_m3")
         if k not in ELECTRIC and any(x not in fig.q.by or k not in fig.q.by[x].points for x in keys):
             raise HTTPException(400, f"「{QUANTITIES[k].name}」只能選有這個點位的迴路，不能用總用電或分類加總")      # 群組是照用電分的，混進水量會變成沒有意義的數字
-        return fig.usage(keys, bucket, n, k, period, w)
+        return fig.usage(keys, bucket, n, k, period, w, place)
 
     @r.get("/demand")
     def demand():
@@ -409,10 +501,15 @@ def make_router(boards: Boards, fig: Figures, alerts, ex, send, chunks, write_xl
             if not head or len(head) > 200 or len(rows) > 50_000 or any(len(x) > len(head) for x in rows):
                 raise ValueError
             rows = [[v if v is None or isinstance(v, bool) or isinstance(v, (int, float)) and math.isfinite(v) else str(v)[:2000] for v in x] for x in rows]
+            extra = []
+            if "notes" in d and d["notes"] is not None:
+                if not isinstance(d["notes"], list) or len(d["notes"]) > 50 or any(not isinstance(x, list) or len(x) != 2 for x in d["notes"]):
+                    raise ValueError
+                extra = [[str(x[0])[:60], str(x[1])[:500]] for x in d["notes"]]
         except (ValueError, KeyError, TypeError):
             raise HTTPException(400, "表格內容不對") from None
         now = int(time.time())
-        info = [x for x in ex.notes(now, now) if x[0] != "期間"]
+        info = [x for x in ex.notes(now, now) if x[0] != "期間"] + extra
         return send(chunks(write_xlsx([("資料", head, rows), ("說明", None, info)])), name, "xlsx")
 
     return r

@@ -1,6 +1,7 @@
 """網頁與唯讀 API。畫面只查資料庫，開再多瀏覽器也不會增加電表的通訊量。"""
 from __future__ import annotations
 
+import re
 import threading
 import time
 from pathlib import Path
@@ -11,12 +12,12 @@ from fastapi.responses import FileResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import __version__, wizard
+from . import __version__, bring, site_settings, wizard
 from .accounts import Accounts, install
 from .alerts import Alerts
 from .analysis import Analysis
 from .api import Keys, make_router
-from .boards import PERIOD, Boards, Figures
+from .boards import ELECTRICITY, MAX_PLACE, PERIOD, Boards, Figures, check_place, check_window
 from .boards import make_router as boards_router
 from .chiller import Chillers
 from .config import Site
@@ -24,6 +25,8 @@ from .events import KINDS as EVENT_KINDS
 from .events import Events
 from .fixes import Fixes
 from .forecast import Forecast
+from .handover import Handover
+from .units import choices
 from .weather import Weather
 from .export import BUCKETS, CSV_CELLS, XLSX_CELLS, Exporter, TooBig, write_csv, write_xlsx
 from .quantities import QUANTITIES
@@ -34,10 +37,13 @@ from .names import Names
 from .notify import SendError
 from .quality import Quality, percent
 from .queries import AGGS, Queries
-from .tariff import PERIODS, PLANS, RATES_FROM, Cost
+from .tariff import PERIODS, PLANS, Cost
+from .trash import KEEP_DAYS as TRASH_DAYS
+from .trash import KEEP_MAX as TRASH_MAX
+from .trash import Trash
 from .tree import UNPLACED, Tree, _split, spot
 from .uptime import Uptime
-from .virtual import Virtuals
+from .virtual import NameTaken, Virtuals
 
 WEB = Path(__file__).parent / "web"
 MAX_KEYS = 12
@@ -120,6 +126,11 @@ class Event(BaseModel):
     key: str = Field("", max_length=300)
 
 
+class VirtualRestore(BaseModel):
+    id: int
+    name: str | None = Field(None, max_length=60)
+
+
 class Rename(BaseModel):
     key: str = Field(max_length=300)
     tag: str = Field("", max_length=100)
@@ -131,27 +142,35 @@ class Rename(BaseModel):
 
 def create_app(site: Site, store, collector, keys: Keys | None = None, backup=None, accounts: Accounts | None = None, hostclock=None, site_file=None, setup_file=None, restart=None, data=None) -> FastAPI:
     app = FastAPI(title=site.title, version=__version__, docs_url=None, redoc_url=None, openapi_url=None)
-    acc = accounts or Accounts(Path(store.path).parent)
-    install(app, acc, site.title)
+    acc = accounts or Accounts(Path(store.path).parent, site.utc_offset_h)
+    if accounts is not None and not getattr(accounts, "_tz_set", False):
+        acc.off_s = int(round(site.utc_offset_h * 3600))
+    install(app, acc, site.title, store=store)
     q = Queries(site, store)
     statuses = lambda: [d for w in collector.workers for d in w.device_status()]
     app.state.history = hist = History(store, site_file, off=q.off)
     app.state.wizard = wz = wizard.Wizard(Path(setup_file) if setup_file else None, site, collector, hist, restart, Path(data or Path(store.path).parent))
-    wizard.install(app, wz, acc)
+    rules = wizard.install(app, wz, acc)
+    site_settings.install(app, wz, *rules)
+    bring.install(app, wz, *rules, Path(data or Path(store.path).parent))
     fx = Fixes(q)
     an, ex = Analysis(q, statuses), Exporter(q, fx)
     money = Cost(an)
     cool = Chillers(q)
     app.state.weather = wx = Weather(site.weather, Path(store.path).parent, q.day0)
     app.state.forecast = fc = Forecast(an, money, wx)
-    vm = Virtuals(q)
+    trash = Trash(store)
+    app.state.trash = trash
+    vm = Virtuals(q, trash=trash)
     app.state.uptime = up = Uptime(store)
     qa = Quality(q, up)
+    ho = Handover(q, qa, collector, vm)
+    app.state.handover = ho
     ev = Events(q, qa)
     figures = Figures(q, an)
     monthly = Monthly(an, money, cool, qa, ev, fx)
     tree = Tree(q, figures)
-    boards = Boards(Path(store.path).parent, site)
+    boards = Boards(Path(store.path).parent, site, lambda k: q.flow.is_spot(k), trash=trash)
     names = Names(q, wz.saving, hist, boards, vm)
     app.state.alerts = al = Alerts(site, store, q, collector, backup, quality=qa, hostclock=hostclock)
     # 還沒開始收集（測試、剛啟動）不算不正常；開始之後每個執行緒都要活著
@@ -172,8 +191,8 @@ def create_app(site: Site, store, collector, keys: Keys | None = None, backup=No
     def get_site():
         return {
             "title": site.title, "name": site.name, "demo": site.demo, "version": __version__, "utc_offset_h": site.utc_offset_h,
-            "categories": q.categories, "work_hours": site.work_hours, "raw_days": site.raw_days, "trend_min": site.trend_min, "carbon_factor": site.carbon_factor,
-            "quantities": {k: {"name": v.name, "unit": v.unit, "group": v.group, "digits": v.digits, "counter": v.counter, "use": v.use, "states": v.states}
+            "categories": q.categories, "work_hours": site.work_hours, "raw_days": site.raw_days, "trend_min": site.trend_min, "carbon_factor": site.at(time.time()).carbon_factor,
+            "quantities": {k: {"name": v.name, "unit": v.unit, "group": v.group, "digits": v.digits, "counter": v.counter, "use": v.use, "states": v.states, "dim": v.dim, "units": [] if v.states else choices(v.dim)}
                            for k, v in QUANTITIES.items()},
             "circuits": [{"id": c.id, "name": c.name, "category": c.category, "area": c.area, "role": c.role,
                           "device": c.device.id if c.device else "", "quantities": list(c.points), **({"text": c.text} if c.role == "virtual" else listed(c))} for c in list(q.by.values())],
@@ -181,8 +200,8 @@ def create_app(site: Site, store, collector, keys: Keys | None = None, backup=No
         }
 
     @app.get("/api/overview")
-    def overview(request: Request):
-        r = dict(q.overview())
+    def overview(request: Request, place: str = Query("", max_length=MAX_PLACE), energy: str = ELECTRICITY):
+        r = dict(q.overview(check_place(q, place, energy)))
         ds = [d for w in collector.workers for d in w.device_status()]
         r["devices_total"] = len(ds)
         r["devices_ok"] = sum(d["state"] == "ok" for d in ds)
@@ -284,8 +303,21 @@ def create_app(site: Site, store, collector, keys: Keys | None = None, backup=No
         return change(vm.preview, b.model_dump() | {"name": b.name.strip() or "試算"})
 
     @app.post("/api/virtual/remove")
-    def virtual_remove(b: VirtualRef):
-        return change(vm.remove, b.id)
+    def virtual_remove(b: VirtualRef, request: Request):
+        return change(vm.remove, b.id, who(request))
+
+    @app.get("/api/virtual/trash")
+    def virtual_trash():
+        return {"items": trash.list("virtual"), "keep_days": TRASH_DAYS, "keep_max": TRASH_MAX}
+
+    @app.post("/api/virtual/restore")
+    def virtual_restore(b: VirtualRestore, request: Request):
+        try:
+            return vm.restore(b.id, who(request), b.name)
+        except NameTaken as e:
+            raise HTTPException(409, str(e)) from None
+        except ValueError as e:
+            raise HTTPException(400, str(e)) from None
 
     # ---------- 改名字 ----------
     @app.post("/api/rename")
@@ -315,12 +347,17 @@ def create_app(site: Site, store, collector, keys: Keys | None = None, backup=No
         who = person(request)
         if request.state.user and request.state.user["role"] != "admin":
             raise HTTPException(403, "只有管理者能還原設定")
-        return change(hist.restore, b.id, who)
+        with app.state.wizard.saving:               # 和設定精靈、系統設定同一把鎖，才不會互相蓋掉
+            return change(hist.restore, b.id, who)
 
     @app.get("/api/comm")
     def comm():
         return {"now": time.time(), "lines": [w.status() for w in collector.workers],
                 "devices": [d for w in collector.workers for d in w.device_status()]}
+
+    @app.get("/api/handover")
+    def handover():
+        return ho.report()
 
     # ---------- 分析 ----------
     def span(start: int, end: int, days: int = 800):
@@ -329,7 +366,7 @@ def create_app(site: Site, store, collector, keys: Keys | None = None, backup=No
         return start, end
 
     def known(key: str) -> str:
-        if key not in q.groups and not an.circuits_of(key):
+        if not q.is_group(key) and not an.circuits_of(key):
             raise HTTPException(400, "找不到這個迴路")
         return key
 
@@ -345,8 +382,34 @@ def create_app(site: Site, store, collector, keys: Keys | None = None, backup=No
         return an.idle(days, a, b)
 
     @app.get("/api/heat")
-    def heat(key: str = "total", days: int = Query(14, ge=1, le=62)):
-        return an.heat(known(key), days)
+    def heat(key: str = "total", days: int = Query(14, ge=1, le=62), quantity: str = "", start: str | None = Query(None, alias="from"), end: str | None = Query(None, alias="to")):
+        key = known(key)
+        window = None
+        if start is not None or end is not None:
+            if not all(x and re.fullmatch(r"\d{1,12}", x) for x in (start, end)):
+                raise HTTPException(400, "開始和結束時間要一起給，而且要是數字")
+            window = (int(start), int(end))
+            check_window(window[0], window[1], q.day0(time.time()))
+        if quantity:
+            if quantity not in QUANTITIES:
+                raise HTTPException(400, "沒有這種量測項目")
+            if q.is_group(key):
+                if quantity not in ("power_kw", "energy_kwh"):
+                    raise HTTPException(400, "合計只能選有效功率或正向電能")
+            elif quantity not in an.by[key].points:
+                raise HTTPException(400, "這個迴路沒有這個點位")
+        return an.heat(key, days, quantity, window)
+
+    @app.get("/api/duration")
+    def duration(key: str = "total", start: str | None = Query(None, alias="from"), end: str | None = Query(None, alias="to")):
+        key = known(key)
+        if not all(x and re.fullmatch(r"\d{1,12}", x) for x in (start, end)):
+            raise HTTPException(400, "開始和結束時間要一起給，而且要是數字")
+        t0, t1 = int(start), int(end)
+        check_window(t0, t1, q.day0(time.time()))
+        if not q.demand_pieces(key):
+            raise HTTPException(400, "這個對象沒有有效功率點位" if q.is_group(key) else "這個迴路沒有有效功率點位")
+        return money.duration(key, t0, t1)
 
     @app.get("/api/compare")
     def compare(key: str, b0: int, b1: int, a0: int, a1: int, temp: str = ""):
@@ -595,17 +658,18 @@ def create_app(site: Site, store, collector, keys: Keys | None = None, backup=No
         at = lambda t: None if t is None else ex.when(t)
         ps = r["periods"]
         head = ["月份", "狀態", *[f"{n}度數" for n in ps.values()], "總度數", *[f"{n}最高需量（kW）" for n in ps.values()], "最高需量（kW）", "發生時間", "基本電費", "流動電費", "平均功率因數", "功率因數調整", "超約附加費", "合計（元）", "平均每度（元）", "資料完整度"]
-        rows = [[x["month"], "完整月份" if x["done"] and x["whole"] else "未滿一個月", *[d(x["period_kwh"][k]) for k in ps], d(x["kwh"]), *[d(x["peaks"].get(k), 1) for k in ps], d(x["max_kw"], 1), at(x["max_at"]),
+        rows = [[x["month"], "完整月份" if x["done"] and x["whole"] else "未滿一個月", *[d(x["period_kwh"].get(k)) for k in ps], d(x["kwh"]), *[d(x["peaks"].get(k), 1) for k in ps], d(x["max_kw"], 1), at(x["max_at"]),
                  d(x["basic"]), d(x["energy"]), d(x["pf"], 3), d(x["pf_adjust"]), d(x["over_cost"]), d(x["total"]), d(x["per_kwh"], 2), d(x["coverage"], 3)] for x in r["months"]]
         a = r["advice"]
         used = m["contract_kw"] or (a and a["best_kw"])
-        info = ex.notes(m["from"], m["to"], [("電價", r["plan_name"]), ("單價", f"台電 {RATES_FROM}起的公告單價，含營業稅" if r["rates_from"] else "依案場設定檔"), ("經常契約容量（kW）", used),
+        info = ex.notes(m["from"], m["to"], [("電價", m["plan_name"]), ("單價", f"台電 {m['rates_from']}起的公告單價，含營業稅" if m["rates_from"] else "依案場設定檔"), ("經常契約容量（kW）", used),
+                                             *[("依月份的設定", f"{x['month']} 和 {x['change_vs']} 不同：{x['change']}" if x["change_vs"] else f"{x['month']} 起{x['change']}") for x in r["months"] if x["change"]],
                                              *([("建議契約容量（kW）", a["best_kw"]), ("建議依據", f"用 {len(a['used'])} 個月的需量試算：{'、'.join(a['used'])}"), *[("注意", x) for x in a["notes"]]] if a else []),
                                              *[("注意", x) for x in r["warnings"]], ("說明", "由電表讀值試算，和台電帳單會有差異，實際金額以帳單為準。"), *qa.notes(q.total_circuits, m["from"], m["to"])])
-        items = [[x["name"], x["area"], x["category"], *[d(x["period_kwh"][k], 1) for k in ps], d(x["kwh"], 1), d(x["cost"])] for x in m["rows"]]
+        items = [[x["name"], x["area"], x["category"], *[d(x["period_kwh"][k], 1) for k in m["periods"]], d(x["kwh"], 1), d(x["cost"])] for x in m["rows"]]
         over = [[at(x["t"]), PERIODS[x["period"]], d(x["kw"], 1), d(x["limit"], 1), d(x["kw"] - x["limit"], 1)] for x in m["over"]]
         curve = [[k, d(v)] for k, v in a["curve"]] if a else []
-        return send(chunks(write_xlsx([("每月電費", head, rows), (f"{month} 各迴路", ["迴路", "樓層", "分類", *[f"{n}度數" for n in ps.values()], "總度數", "流動電費（元）"], items),
+        return send(chunks(write_xlsx([("每月電費", head, rows), (f"{month} 各迴路", ["迴路", "樓層", "分類", *[f"{n}度數" for n in m["periods"].values()], "總度數", "流動電費（元）"], items),
                                        (f"{month} 超約時刻", ["時間", "時段", "需量（kW）", "可用容量（kW）", "超出（kW）"], over), ("契約容量試算", ["經常契約容量（kW）", "基本電費加超約附加費（元）"], curve), ("說明", None, info)])), f"電費試算_{month}", "xlsx")
 
     # ---------- 儀表板 ----------

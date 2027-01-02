@@ -8,7 +8,7 @@ const fromDate = (s) => Date.parse(s + 'T00:00:00Z') / 1000 - SITE.utc_offset_h 
 const nowS = () => Math.floor(Date.now() / 1000);
 const circuitOf = (id) => SITE.circuits.find((c) => c.id === id);
 const showErr = (el, e) => { el.innerHTML = `<section class="card"><p class="bad-t">${esc(e.message)}</p></section>`; };
-const groupOptions = (sel) => sourceOptions(sel);
+const groupOptions = (sel, onlyPower = false) => sourceOptions(sel, onlyPower);
 // 按「看趨勢」：帶著這個迴路跳到歷史趨勢
 function seeTrend(id, quantities) {
   if (isGroup(id)) { T.picked = []; toggle(id + ':power_kw'); T.quantity = 'power_kw'; T.by = 'q'; T.filter = ''; location.hash = 'trend'; return; }
@@ -54,7 +54,7 @@ async function idle(alive) {
   <div class="card tile"><span class="muted">下班後幾乎沒降的迴路</span><b>${flags} <small>個</small></b><span class="muted">非上班時段平均功率仍有上班時的七成以上</span></div></div>
   <section class="card"><div class="head"><h2>每天各小時的平均功率</h2><label class="field"><span class="muted">看哪一個</span><select id="heat-key">${groupOptions(U.heat)}</select></label></div><div id="heat"></div></section>
   <section class="card"><div class="head"><h2>各迴路排名（非上班時段用電多的在前）</h2><a class="btn" href="api/report/idle?${qs}">下載 Excel</a></div>${r.rows.length ? `<div class="scroll"><table><thead><tr><th scope="col">迴路</th><th scope="col" class="num">非上班用電<br>kWh</th><th scope="col" class="num">占比</th><th scope="col" class="num">上班平均<br>kW</th><th scope="col" class="num">平日下班後<br>kW</th><th scope="col" class="num">假日<br>kW</th><th scope="col" class="num">半夜 0–5 點<br>kW</th><th scope="col">提醒</th><th scope="col"></th></tr></thead><tbody>${r.rows.map((x) => `<tr><th scope="row">${esc(x.name)}<br><span class="muted" style="font-weight:400">${esc([x.area, x.category].filter(Boolean).join('・'))}</span></th><td class="num">${kwh(x.off_kwh)}</td><td class="num">${x.off_share == null ? '—' : nf(x.off_share * 100) + '%'}</td><td class="num">${k(x.work_kw)}</td><td class="num">${k(x.night_kw)}</td><td class="num">${k(x.holiday_kw)}</td><td class="num">${k(x.deep_kw)}</td><td>${x.flag ? '<span class="tag warn">⚠ 下班後幾乎沒降</span>' : ''}${x.coverage < .9 ? `<br><span class="muted">資料只有 ${nf(x.coverage * 100)}%</span>` : ''}</td><td><button type="button" class="text" data-see="${esc(x.circuit)}">看趨勢</button></td></tr>`).join('')}</tbody></table></div>` : '<p class="empty">這段期間沒有完整的一天可以分析</p>'}
-  <p class="muted">假日是週六、週日，加上設定檔 holidays 寫的日期。冰箱、機房、消防這類本來就要整天運轉的設備不算浪費。</p></section>`;
+  <p class="muted">假日是週六、週日，加上「系統設定」填的假日。冰箱、機房、消防這類本來就要整天運轉的設備不算浪費。</p></section>`;
   wireTrend($('#out'));
   clearPlots();
   plots.push(() => { U.drawHeat = null; });
@@ -91,7 +91,7 @@ async function cmp(alive) {
   $('#out').innerHTML = `<div class="row"><section class="card hero"><span class="muted">${esc(name)}，改善後 ${r.after_days} 天</span><b>${up ? '增加' : '節省'} ${nf(Math.abs(r.saved_ratio) * 100, 1)}<small>%</small></b><span class="${sure ? (up ? 'bad-t' : 'good') : 'warn-t'}">${kwh(Math.abs(r.saved_kwh))} kWh，誤差 ±${kwh(r.error_kwh)} kWh${sure ? '' : '，差異還不明確'}</span></section>
   <div class="card tile"><span class="muted">沒有改善的話</span><b>${kwh(r.baseline_kwh)} <small>kWh</small></b><span class="muted">依改善前 ${r.before_days} 天推算</span></div>
   <div class="card tile"><span class="muted">實際用電</span><b>${kwh(r.actual_kwh)} <small>kWh</small></b><span class="muted">平均每天${up ? '多' : '少'} ${nf(Math.abs(r.saved_per_day), 1)} kWh</span></div>
-  <div class="card tile"><span class="muted">${up ? '增加' : '減少'}碳排</span><b>${nf(Math.abs(r.co2_kg), 0)} <small>kgCO₂e</small></b><span class="muted">係數 ${nf(SITE.carbon_factor, 3)}</span></div></div>
+  <div class="card tile"><span class="muted">${up ? '增加' : '減少'}碳排</span><b>${nf(Math.abs(r.co2_kg), 0)} <small>kgCO₂e</small></b><span class="muted">${r.carbon_factor == null ? '依各月係數' : `係數 ${nf(r.carbon_factor, 3)}`}</span></div></div>
   ${r.warnings.length ? `<section class="card"><h2>看結果前要注意</h2><ul style="margin:0;padding-left:20px">${r.warnings.map((w) => `<li>${esc(w)}</li>`).join('')}</ul></section>` : ''}
   <section class="card"><div class="head"><h2>每天用電（kWh）</h2><div class="legend"><span><i class="key" style="background:var(--c1)"></i>實際</span><span><i class="key" style="background:var(--c3)"></i>依改善前推算</span></div></div><div id="cmp"></div><div id="cmp-ev"></div>
   <p class="muted">推算方式：${esc(r.model)}。改善前每天的推算誤差約 ${nf(r.cv * 100)}%。資料不完整的日子不採用。</p><div><a class="btn" href="api/report/compare?${qs}">下載 Excel（含每日明細）</a></div></section>`;

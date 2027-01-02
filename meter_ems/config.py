@@ -1,8 +1,10 @@
 """案場設定檔（YAML）：換案場只換這一份。"""
 from __future__ import annotations
 
+import math
 import os
 import re
+import time
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
@@ -14,6 +16,7 @@ from .quantities import QUANTITIES
 from .store import TREND_MAX
 from .templates import PROTOCOLS, ConfigError
 
+MAX_FLOOR_M2 = 10_000_000
 PORTS = {"modbus-tcp": 502, "bacnet-ip": 47808, "mqtt": 1883, "opc-ua": 4840, "rest": 0, "database": 0, "snmp": 161}
 DB_PORTS = {"sqlserver": 1433, "postgresql": 5432, "mysql": 3306, "sqlite": 0}
 OPTIONS = {     # 各通訊格式可以多寫的欄位
@@ -138,6 +141,16 @@ class Site:
     trend_max: int = TREND_MAX              # 每個點位最多存幾筆
     nodes: list[Node] = field(default_factory=list)     # 沒有電表的配電盤
     title: str = DEFAULT_TITLE              # 系統名稱（左上角、登入頁、分頁與通知標題）
+    changes: "tuple[tariff.Change, ...]" = ()       # 之後各月份改用的契約容量、電價、碳排係數
+    floor_m2: float | None = None           # 全館樓地板面積（平方公尺），月報算每平方公尺用電用
+
+    def in_month(self, month: str) -> "tariff.Terms":
+        """那個月（"2027-03"）適用的契約容量、電價和碳排係數。contract_kw、tariff、carbon_factor 是最早的值，不要直接拿來算。"""
+        return tariff.terms(self.contract_kw, self.tariff, self.carbon_factor, self.changes, month)
+
+    def at(self, t: float) -> "tariff.Terms":
+        """那個時間所在月份適用的值，月份依案場時區。"""
+        return self.in_month(time.strftime("%Y-%m", time.gmtime(t + self.utc_offset_h * 3600)))
 
     @property
     def circuits(self) -> list[Circuit]:
@@ -491,12 +504,25 @@ def parse(d: dict, extra_templates: Path | None = None, folder: Path | None = No
     keep = s.get("trend_max") or TREND_MAX
     if not isinstance(keep, int) or keep < 70_080:
         raise ConfigError("site 的 trend_max 要是整數，至少 70080（15 分鐘一筆的兩年），否則電費和月報會缺資料")
+    floor_m2 = parse_floor_m2(s.get("floor_m2"))
     return Site(str(s.get("name", "未命名案場")), float(ck) if ck else None, float(s.get("carbon_factor", 0.467)),
                 float(s.get("utc_offset_h", 8)), int(s.get("raw_days", 90)), lines, devs, bool(s.get("demo", False)),
                 _dates(s, "holidays"), _dates(s, "workdays"), (float(hours[0]), float(hours[1])), tariff.parse(s.get("tariff")),
                 al, backup.parse(d.get("backup")), hostclock.parse(d.get("clock")), str(s.get("report_by") or "")[:60], monthly_mail.parse(d.get("monthly_mail"), al),
                 chiller.parse(d.get("chillers"), [c for x in devs for c in x.circuits]), weather.parse(d.get("weather"), [c for x in devs for c in x.circuits]), int(trend), keep, nodes,
-                clean_title(s.get("title")))
+                clean_title(s.get("title")), tariff.parse_changes(s.get("changes")), floor_m2)
+
+
+def parse_floor_m2(v, where: str = "site 的 floor_m2") -> float | None:
+    """全館面積（平方公尺）：選填；填了就要是大於 0、最多 10,000,000 的有限數字。"""
+    if v is None:
+        return None
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        raise ConfigError(f"{where}（全館面積）要是大於 0、最多 10,000,000 的數字")
+    v = float(v)
+    if not math.isfinite(v) or v <= 0 or v > MAX_FLOOR_M2:
+        raise ConfigError(f"{where}（全館面積）要是大於 0、最多 10,000,000 的數字")
+    return v
 
 
 def default_role(points) -> str:

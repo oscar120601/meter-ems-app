@@ -46,7 +46,7 @@ class Quality:
                 else:
                     gaps.append((g0, g1))
             lost = min(sum(y - x for x, y in gaps), b - start)
-            d[p] = {"rate": 1 - lost / (b - start), "missing_s": lost, "gaps": gaps}
+            d[p] = {"rate": 1 - lost / (b - start), "missing_s": lost, "gaps": gaps, "start": start}
         return d
 
     def _measured(self, pids: list[str], t0: float, t1: float) -> dict[str, dict]:
@@ -80,6 +80,37 @@ class Quality:
         rows = [(c, (x := worst(c))["rate"], x["missing_s"]) for c in cs]
         good = [r for _, r, _ in rows if r is not None]
         return (sum(good) / len(good) if good else None), rows
+
+    def rates_for_spans(self, circuits: list[Circuit], spans: list[tuple[int, int]]) -> list[float | None]:
+        """一次算多個不重疊區間的平均完整率，結果和逐一呼叫 rate() 相同。"""
+        if not spans:
+            return []
+        cs = [c for c in circuits if c.points]
+        key = {c.id: [f"{c.id}:{k}" for k in ("power_kw", "energy_kwh") if k in c.points] or [self._pid(c)] for c in cs}
+        pids = list(dict.fromkeys(p for v in key.values() for p in v))
+        norm = [self._range(a, b) for a, b in spans]
+        first = self.store.first_seen()
+        fast = [p for p in pids if p not in self.store.virtual and max(1, math.ceil(self.q._interval(*p.rsplit(":", 1)) / B15)) * B15 == B15]
+        slow = [p for p in pids if p not in fast]
+        counts = self.store.slot_counts(fast, norm) if fast else {}
+        out: list[float | None] = []
+        for i, (t0, t1) in enumerate(norm):
+            d = self._detail(slow, t0, t1) if slow else {}
+            for p in fast:
+                start = max(t0, first[p] // B15 * B15) if p in first else t1
+                want = (t1 - start) // B15
+                if want <= 0:
+                    d[p] = {"rate": None}
+                else:
+                    n = min(counts.get((p, i), 0), want)
+                    d[p] = {"rate": 1 - (want - n) * B15 / (t1 - start)}
+            good = []
+            for c in cs:
+                rs = [d[p]["rate"] for p in key[c.id] if d[p]["rate"] is not None]
+                if rs:
+                    good.append(min(rs))
+            out.append(sum(good) / len(good) if good else None)
+        return out
 
     def notes(self, circuits: list[Circuit], t0: float, t1: float) -> list[tuple[str, str]]:
         """寫進報表「說明」頁的完整率。"""
